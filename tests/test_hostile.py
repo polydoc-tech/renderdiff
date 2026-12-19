@@ -2,6 +2,7 @@
 run, and never identical. The caps hold, poppler is the one found by absolute path, and
 summary.md and report.html stay inert whatever a document or a file name holds."""
 
+import argparse
 import html
 import json
 import os
@@ -528,6 +529,20 @@ def test_a_symlink_within_the_input_tree_is_followed(tmp_path):
     assert code == 0 and [d["id"] for d in summary(out)["docs"]] == ["link.pdf", "real/doc.pdf"]
 
 
+def test_a_results_json_file_takes_its_kind_from_its_own_name_not_a_symlink_target(tmp_path):
+    for label, fixture in (("base", "doc.pdf"), ("head", "doc-again.pdf")):
+        root = tmp_path / label
+        (root / "store").mkdir(parents=True)
+        shutil.copy(FIXTURES / fixture, root / "store" / "3f2a9c")
+        (root / "a.pdf").symlink_to(root / "store" / "3f2a9c")
+        (root / "results.json").write_text(
+            json.dumps({"docs": {"a.pdf": {"file": "a.pdf"}}}), encoding="utf-8"
+        )
+    code, out = run(tmp_path, tmp_path / "base", tmp_path / "head")
+    (doc,) = summary(out)["docs"]
+    assert (code, doc["kind"], doc["classes"]) == (0, "pdf", ["identical"])
+
+
 def test_a_results_json_that_leads_outside_is_trouble(tmp_path, capsys):
     outside = tmp_path / "outside.json"
     outside.write_text(json.dumps({"docs": {}}), encoding="utf-8")
@@ -595,6 +610,21 @@ def test_a_cap_must_be_a_number_above_zero(tmp_path, capsys, flag, value):
     with pytest.raises(SystemExit) as e:
         run(tmp_path, FIXTURES / "doc.pdf", FIXTURES / "doc.pdf", flag, value)
     assert e.value.code == 2 and "must be a finite number above 0" in capsys.readouterr().err
+
+
+def test_a_cap_too_large_for_a_float_is_trouble(tmp_path, capsys):
+    with pytest.raises(SystemExit) as e:
+        run(tmp_path, FIXTURES / "doc.pdf", FIXTURES / "doc.pdf", "--max-pages", "1" + "0" * 400)
+    assert e.value.code == 2 and "is too large" in capsys.readouterr().err
+
+
+def test_a_crash_while_reading_the_arguments_is_trouble(monkeypatch, capsys):
+    def broken(self, args=None, namespace=None):
+        raise RuntimeError("parser broke")
+
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", broken)
+    assert main(["compare", "a", "b"]) == 2
+    assert "parser broke" in capsys.readouterr().err
 
 
 def test_the_summary_records_the_caps_and_the_programs(tmp_path):

@@ -140,7 +140,7 @@ is published.
 
 ```sh
 docker build --tag renderdiff .
-docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL \
+docker run --rm --network none --read-only --tmpfs /tmp:size=1g --cap-drop ALL \
   --security-opt no-new-privileges --memory 4g --pids-limit 64 \
   --user "$(id -u):$(id -g)" --volume "$PWD:/work" \
   renderdiff compare base head
@@ -148,8 +148,10 @@ docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL \
 
 The container sees the current directory as `/work`, so `BASE`, `HEAD`, `--out` and
 `--accepted` are paths below it. The flags bound what the caps in [Limits](#limits) do not: no
-network, no capabilities, writes only to the current directory and `/tmp`, 4 GB of memory (a pair
-of images at the pixel cap takes about 2.4 GB), and 64 processes. CI runs this command on every
+network, no capabilities, writes only to the current directory and `/tmp`, 64 processes, and 4 GB
+of memory. The memory covers a pair of images at the pixel cap (about 2.4 GB) and `/tmp`, where
+the rendered pages go: files in a tmpfs count as memory, so `/tmp` gets 1 GB. A document whose
+pages do not fit there gets an `error` finding, and the run goes on. CI runs this command on every
 pull request.
 
 ## Accepting a diff

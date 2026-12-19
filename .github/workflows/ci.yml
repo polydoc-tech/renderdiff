@@ -108,7 +108,7 @@ jobs:
         run: |
           mkdir out
           run() {
-            docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL \
+            docker run --rm --network none --read-only --tmpfs /tmp:size=1g --cap-drop ALL \
               --security-opt no-new-privileges --memory 4g --pids-limit 64 \
               --user "$(id -u):$(id -g)" --volume "$PWD:/work" \
               renderdiff "$@"
@@ -125,8 +125,9 @@ jobs:
     with:
       source-paths: src/
 
-  # The one check to require once the repository has rulesets, instead of each leg, so adding
-  # or dropping a leg needs no change there. It passes only when every job it needs passed.
+  # The check to require once the repository has rulesets, instead of each leg, so adding or
+  # dropping a leg needs no change there. It passes only when every job it needs passed. The
+  # rulesets require each guard job by its own name, as in the other polydoc-tech repos.
   ci-ok:
     if: ${{ always() }}
     needs: [lint, test, test-poppler-floor, docker]

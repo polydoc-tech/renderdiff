@@ -2,14 +2,17 @@ name: Release
 
 # Publishes renderdiff to PyPI with Trusted Publishing (OIDC), so no PyPI token exists, and
 # creates the GitHub release. pypa/gh-action-pypi-publish uploads a PEP 740 attestation for each
-# file. A release runs from a vX.Y.Z tag on main.
+# file. A release runs from a vX.Y.Z tag on main: push the tag, or dispatch the workflow on it.
 #
-# Every other run builds and tests the distributions and publishes nothing: a dispatch, and a
-# pull request that changes this file or pyproject.toml. Renovate merges patch and digest
-# updates of the actions below on its own, so a pull request is where a broken pin shows.
+# Every other run builds and tests the distributions and publishes nothing: a dispatch on a
+# branch, and a pull request that changes this file or pyproject.toml. Renovate merges patch and
+# digest updates of the actions below on its own, so a pull request is where a broken pin shows.
 #
-# One-time setup on pypi.org: a Trusted Publisher for the project renderdiff with owner
-# polydoc-tech, repository renderdiff, workflow release.yml and environment release.
+# One-time setup, before the first tag:
+# - on GitHub, an environment `release` whose deployment branches and tags allow only the tag
+#   pattern v*.*.*;
+# - on pypi.org, a Trusted Publisher for the project renderdiff with owner polydoc-tech,
+#   repository renderdiff, workflow release.yml and environment release.
 on:
   push:
     tags:
