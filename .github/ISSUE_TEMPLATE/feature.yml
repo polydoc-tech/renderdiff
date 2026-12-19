@@ -1,0 +1,20 @@
+name: Feature request
+description: Something renderdiff should do that it does not.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Please check the scope in CONTRIBUTING.md first: a request outside it is closed with a
+        pointer there.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you are trying to do, and where renderdiff gets in the way.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you propose
