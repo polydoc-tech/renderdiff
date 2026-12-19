@@ -6,9 +6,11 @@ difference gets a class, and a diff that a person has read and accepted is recor
 `accepted.json`, with the reason. The command fails while any unaccepted diff is left.
 
 It has no release yet. To run it from a checkout, set up the development environment in
-[CONTRIBUTING.md](CONTRIBUTING.md) and use `uv run renderdiff`. It needs Python 3.13 or newer and
-poppler's command-line tools (`pdfinfo`, `pdffonts`, `pdftotext`, `pdftoppm`) on `PATH`. CI tests
-it on Linux only.
+[CONTRIBUTING.md](CONTRIBUTING.md) and use `uv run renderdiff`, or build the image in
+[Run it in a container](#run-it-in-a-container). It needs Python 3.13 or newer and poppler 22.12 or
+newer, whose command-line tools (`pdfinfo`, `pdffonts`, `pdftotext`, `pdftoppm`) it runs. CI tests
+it on Linux only: on Python 3.13 and 3.15, on the oldest dependency versions `pyproject.toml`
+allows, and on poppler 22.12.0.
 
 ## Run it
 
@@ -119,7 +121,8 @@ Input that would make a report unsafe is trouble (exit 2), not a finding:
 
 ## Using it safely
 
-- Run it with no network, as with `docker run --network none`. It needs none.
+- Run it with no network. It needs none. [Run it in a container](#run-it-in-a-container) also
+  bounds its memory, its processes and where it can write.
 - `report.html` holds images of the pages compared, so treat it as confidential as the documents.
   It runs no script and loads nothing: its Content Security Policy allows inline styles and
   `data:` images only.
@@ -129,6 +132,27 @@ Input that would make a report unsafe is trouble (exit 2), not a finding:
   command.
 - Run `accept` only on an output directory from a run you trust. `accept` takes whatever
   `accept-candidates.json` holds and prints each entry it adds, with its classes and output.
+
+## Run it in a container
+
+The [Dockerfile](Dockerfile) builds an image with renderdiff and poppler from a checkout. No image
+is published.
+
+```sh
+docker build --tag renderdiff .
+docker run --rm --network none --read-only --tmpfs /tmp:size=1g --cap-drop ALL \
+  --security-opt no-new-privileges --memory 4g --pids-limit 64 \
+  --user "$(id -u):$(id -g)" --volume "$PWD:/work" \
+  renderdiff compare base head
+```
+
+The container sees the current directory as `/work`, so `BASE`, `HEAD`, `--out` and
+`--accepted` are paths below it. The flags bound what the caps in [Limits](#limits) do not: no
+network, no capabilities, writes only to the current directory and `/tmp`, 64 processes, and 4 GB
+of memory. The memory covers a pair of images at the pixel cap (about 2.4 GB) and `/tmp`, where
+the rendered pages go: files in a tmpfs count as memory, so `/tmp` gets 1 GB. A document whose
+pages do not fit there gets an `error` finding, and the run goes on. CI runs this command on every
+pull request.
 
 ## Accepting a diff
 

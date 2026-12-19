@@ -28,9 +28,12 @@ def positive[T: (int, float)](kind: Callable[[str], T]) -> Callable[[str], T]:
     def parse(text: str) -> T:
         try:
             value = kind(text)
+            usable = math.isfinite(value) and value > 0
         except ValueError:
             raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
-        if not (math.isfinite(value) and value > 0):
+        except OverflowError:
+            raise argparse.ArgumentTypeError(f"{text!r} is too large") from None
+        if not usable:
             raise argparse.ArgumentTypeError(f"{text!r} must be a finite number above 0")
         return value
 
@@ -208,9 +211,9 @@ def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(encoding="utf-8")
-    # argparse exits 2 on a usage error, which is trouble here too.
-    a = parser().parse_args(argv)
     try:
+        # argparse exits 2 on a usage error, which is trouble here too.
+        a = parser().parse_args(argv)
         return compare(a) if a.command == "compare" else accept_command(a)
     except HarnessError as e:
         print(f"renderdiff: {printable(str(e))}", file=sys.stderr)

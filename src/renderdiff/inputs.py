@@ -142,8 +142,10 @@ def entry(root: pathlib.Path, results: pathlib.Path, doc: str, spec: object) -> 
         raise HarnessError(f"{where}: {problem}")
     file = None
     if "file" in spec:
-        file = (root / spec["file"]).resolve()
-        if not file.is_relative_to(root.resolve()):
+        # Unresolved, so the kind comes from this name and not from a symlink's target, as it
+        # does for a directory without results.json.
+        file = root / spec["file"]
+        if not file.resolve().is_relative_to(root.resolve()):
             raise HarnessError(f"{where}: file {spec['file']!r} is outside {root}")
         if file.is_dir():
             raise HarnessError(f"{where}: file {spec['file']!r} is a directory")
