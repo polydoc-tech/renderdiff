@@ -430,6 +430,18 @@ def test_a_reader_server_that_dies_is_trouble_and_the_next_read_starts_another()
     assert pdfread.isolated(pdfread.first_look, FIXTURES / "doc.pdf", (), 2**30, cap=2**30)
 
 
+@pytest.mark.skipif(not pdfread.ISOLATE, reason="the reader runs in a child on Linux only")
+def test_the_reader_imports_nothing_from_the_directory_renderdiff_runs_in(tmp_path, monkeypatch):
+    (tmp_path / "pikepdf.py").write_text("raise SystemExit(3)", encoding="ascii")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pdfread, "SERVER", pdfread.Server())
+    try:
+        look = pdfread.isolated(pdfread.first_look, FIXTURES / "doc.pdf", (), 2**30, cap=2**30)
+    finally:
+        pdfread.SERVER.stop()
+    assert look.pages == 1
+
+
 def test_the_reader_loads_no_numpy():
     # The server forks a child for each read, and numpy starts threads that a fork leaves out.
     code = "import sys, renderdiff.pdfread; print(sorted(m for m in sys.modules if 'numpy' in m))"

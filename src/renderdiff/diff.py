@@ -12,6 +12,11 @@ the stretches between such anchors go to the matcher, so a long text with change
 through it costs steps for each stretch, not for the whole text. Page breaks are not used to cut
 the text: a running header or footer makes the text around every break look the same when
 words have moved across it.
+
+An anchor wins over the words it moved past. That keeps a word that a reflow pushed past the
+footer and header on the next page matched. It also means that a word that moved past a longer
+run of words that each occur more than once shows as that run removed and added, where difflib
+alone would show the one word removed and added. Both cases look the same to the diff.
 """
 
 import bisect

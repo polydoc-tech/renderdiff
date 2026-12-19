@@ -704,7 +704,8 @@ class Server:
     def ask(self, request: bytes) -> tuple[str, Any]:
         if self.process is None:
             self.process = subprocess.Popen(
-                [sys.executable, "-c", "from renderdiff.pdfread import serve; serve()"],
+                # -P: -c would put the working directory first on the module path.
+                [sys.executable, "-P", "-c", "from renderdiff.pdfread import serve; serve()"],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
             )
