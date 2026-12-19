@@ -22,9 +22,9 @@ from hypothesis import strategies as st
 from markdown_it import MarkdownIt
 from PIL import Image
 
-from renderdiff import core, inputs, output, pdf, poppler, text
+from renderdiff import core, inputs, output, pdf, poppler, report, text
 from renderdiff.__main__ import main
-from renderdiff.model import LimitExceeded
+from renderdiff.model import MAX_MESSAGE_CHARS, DocResult, LimitExceeded
 from renderdiff.poppler import Poppler
 from renderdiff.settings import Settings
 
@@ -653,7 +653,16 @@ def test_a_missing_password_file_is_trouble(tmp_path, capsys):
 
 
 @pytest.mark.parametrize(
-    "flag, value", [("--max-pixels", "0"), ("--max-pages", "-1"), ("--page-timeout", "nan")]
+    "flag, value",
+    [
+        ("--max-pixels", "0"),
+        ("--max-pages", "-1"),
+        ("--page-timeout", "nan"),
+        ("--max-text-bytes", "0"),
+        ("--max-poppler-memory", "-5"),
+        ("--max-diff-steps", "0"),
+        ("--max-decoded-bytes", "-1"),
+    ],
 )
 def test_a_cap_must_be_a_number_above_zero(tmp_path, capsys, flag, value):
     with pytest.raises(SystemExit) as e:
@@ -687,16 +696,159 @@ def test_the_summary_records_the_caps_and_the_programs(tmp_path):
         "40",
         "--page-timeout",
         "2.5",
+        "--max-text-bytes",
+        "3000000",
+        "--max-poppler-memory",
+        "900000000",
+        "--max-diff-steps",
+        "70000",
+        "--max-decoded-bytes",
+        "80000000",
     )
     assert code == 0
     s = summary(out)
-    assert {k: s["settings"][k] for k in ("max_pixels", "max_pages", "page_timeout")} == {
-        "max_pixels": 5_000_000,
-        "max_pages": 40,
-        "page_timeout": 2.5,
-    }
+    assert (
+        s["settings"]
+        | {
+            "max_pixels": 5_000_000,
+            "max_pages": 40,
+            "page_timeout": 2.5,
+            "max_text_bytes": 3_000_000,
+            "max_poppler_memory": 900_000_000,
+            "max_diff_steps": 70_000,
+            "max_decoded_bytes": 80_000_000,
+        }
+        == s["settings"]
+    )
     assert s["tool"]["programs"] == {k: str(v) for k, v in POPPLER.paths.items()}
     assert re.fullmatch(r"expat_\d+\.\d+\.\d+", s["tool"]["dependencies"]["expat"])
+
+
+REPORT_FILES = ("summary.json", "summary.md", "report.html", "junit.xml", "accept-candidates.json")
+
+
+@pytest.mark.parametrize("name", REPORT_FILES)
+def test_a_report_file_that_is_a_symlink_is_replaced_and_never_written_through(tmp_path, name):
+    out = tmp_path / "out"
+    out.mkdir()
+    victim = tmp_path / "victim"
+    victim.write_text("keep", encoding="utf-8")
+    (out / name).symlink_to(victim)
+    code, _ = run(tmp_path, FIXTURES / "doc.pdf", FIXTURES / "doc-text.pdf")
+    assert code == 1 and victim.read_text(encoding="utf-8") == "keep"
+    assert not (out / name).is_symlink() and (out / name).stat().st_size > 4
+    assert sorted(f.name for f in out.iterdir()) == sorted(REPORT_FILES)
+
+
+def test_an_out_directory_that_is_a_symlink_is_trouble(tmp_path, capsys):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (tmp_path / "out").symlink_to(elsewhere)
+    code, _ = run(tmp_path, FIXTURES / "doc.pdf", FIXTURES / "doc-text.pdf")
+    assert code == 2 and "leads through the symlink" in capsys.readouterr().err
+    assert not list(elsewhere.iterdir())
+
+
+@pytest.mark.parametrize("out", ["build/renderdiff", "build/../out", "{checkout}/build/renderdiff"])
+def test_an_out_directory_below_a_symlink_in_the_checkout_is_trouble(
+    tmp_path, monkeypatch, capsys, out
+):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / "build").symlink_to(elsewhere)
+    monkeypatch.chdir(checkout)
+    out = out.format(checkout=checkout)
+    argv = ["compare", str(FIXTURES / "doc.pdf"), str(FIXTURES / "doc-text.pdf"), "--out", out]
+    assert main(argv) == 2 and "leads through the symlink" in capsys.readouterr().err
+    assert not list(elsewhere.iterdir()) and not (tmp_path / "out").exists()
+
+
+def test_a_symlink_above_the_current_directory_is_the_machines_own(tmp_path, monkeypatch):
+    real = tmp_path / "real"
+    (real / "work").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(real)
+    monkeypatch.chdir(tmp_path / "link" / "work")
+    argv = ["compare", str(FIXTURES / "doc.pdf"), str(FIXTURES / "doc.pdf"), "--out", "out"]
+    assert main(argv) == 0 and (real / "work" / "out" / "summary.json").exists()
+    absolute = str(tmp_path / "link" / "work" / "out2")
+    assert main([*argv[:-1], absolute]) == 0
+
+
+def long_results(count, length, char):
+    """count open documents, each with an id and a finding of length characters."""
+    results = []
+    for n in range(count):
+        res = DocResult(f"{n:04d}-{char * length}.pdf", "pdf")
+        res.add("content", "words", char * length)
+        results.append(res)
+    return results
+
+
+@pytest.mark.parametrize("char", ["i", "`"])
+def test_summary_md_lists_at_most_fifty_documents_and_clips_what_it_quotes(char):
+    results = long_results(300, 5000, char)
+    for res in results[:40]:
+        res.accepted = {"reason": "r" * 5000}
+        res.notes.append("a note")
+    md = report.summary_md(report.Run(results, {}, {}, [], "content", "2026-01-01"))
+    assert len(md) < 65_536
+    listed = [line for line in md.splitlines() if line.startswith("- `")]
+    assert len(listed) == report.MAX_LISTED
+    assert "- and 210 more: see report.html or summary.json" in md
+    assert "- and 40 more: see report.html or summary.json" in md
+    assert "### Notes (40)" in md and "characters cut" in md
+
+
+@given(st.text(alphabet="`a ", max_size=2000), st.sampled_from([200, 300]))
+@example("`" * 1000, 300)
+def test_a_quoted_value_fits_its_limit_fences_included(value, limit):
+    span = report.quoted(value, limit)
+    assert len(span) <= limit
+    rendered = MarkdownIt("commonmark").render(f"x {span} y")
+    assert len(re.findall(r"<code>", rendered)) == 1
+
+
+def test_a_message_is_clipped_at_both_ends():
+    res = DocResult("doc.pdf", "pdf")
+    res.add("content", "words", "start " + "m" * 10_000 + " end")
+    [finding] = res.findings
+    assert len(finding.message) <= MAX_MESSAGE_CHARS
+    assert finding.message.startswith("start ") and finding.message.endswith(" end")
+    assert "characters cut" in finding.message
+
+
+@given(st.text(max_size=3000), st.integers(40, 2000))
+def test_a_clipped_text_fits_its_limit_and_counts_what_it_cut(value, limit):
+    clipped = text.clip(value, limit)
+    assert len(clipped) <= limit
+    m = re.search(r"\[\.\.\. (\d+) characters cut \.\.\.\]", clipped)
+    if len(value) <= limit:
+        assert clipped == value
+        return
+    assert m and int(m[1]) == len(value) - (len(clipped) - len(m[0]))
+    assert value.startswith(clipped[: m.start()]) and value.endswith(clipped[m.end() :])
+
+
+def test_a_long_changed_run_of_words_is_quoted_clipped():
+    word = ("w", 0.0, 0.0, 1.0, 1.0)
+    base = [[word] * 2 + [("old", 0.0, 0.0, 1.0, 1.0)] * 500]
+    head = [[word] * 2 + [("new", 0.0, 0.0, 1.0, 1.0)] * 500]
+    res = DocResult("doc.pdf", "pdf")
+    pdf.compare_words(res, base, head)
+    [finding] = [f for f in res.findings if f.layer == "words"]
+    assert len(finding.message) < 2 * pdf.MAX_QUOTE_CHARS + 100
+    assert finding.message.count("characters cut") == 2
+
+
+def test_report_html_shows_no_bidi_control_and_keeps_the_lines_of_a_text_diff():
+    res = DocResult(f"doc{RLO}.pdf", "pdf")
+    res.add("content", "words", f"changed {RLO}gnirts")
+    res.text_diff = f"--- base\n+++ head\n-a{RLO}b\n+ab"
+    page = report.report_html(report.Run([res], {}, {}, [], "content", "2026-01-01"))
+    assert RLO not in page
+    assert f"<pre>--- base\n+++ head\n-a{chr(0xFFFD)}b\n+ab</pre>" in page
 
 
 # What the output does with hostile text

@@ -59,6 +59,21 @@ def code(text: str) -> str:
     return f"{fence}{pad}{text}{pad}{fence}"
 
 
+def clip(text: str, limit: int) -> str:
+    """text in at most limit characters: its middle gives way to a note of how many characters
+    were cut. The middle, because the start of a finding says what changed and its end often
+    holds the new value."""
+    keep = limit
+    while len(text) > keep:
+        note = f"[... {len(text) - keep} characters cut ...]"
+        if keep + len(note) <= limit:
+            start = (keep + 1) // 2
+            return f"{text[:start]}{note}{text[len(text) - (keep - start) :]}"
+        # The note's length depends on the count it gives, which grows as keep shrinks.
+        keep = limit - len(note)
+    return text
+
+
 def traceback_text(e: BaseException) -> str:
     """The stack of e, then e on one printable line: its message can quote a document."""
     stack = "".join(traceback.format_tb(e.__traceback__))
@@ -74,16 +89,27 @@ class Refused(ET.ParseError):
     """The XML declares an entity, or has a DOCTYPE where none is allowed."""
 
 
-def parse_xml(data: bytes, *, doctype: bool) -> ET.Element:
-    """data as an element tree, as ElementTree builds it, refusing any entity declaration, and
-    any DOCTYPE unless doctype is true.
-
-    Entity declarations are what entity expansion attacks need. expat fetches no external DTD
-    or entity by itself. Raises ET.ParseError for XML that is not well-formed, and Refused.
-    """
-    builder = ET.TreeBuilder()
+def xml_parser(*, doctype: bool) -> xml.parsers.expat.XMLParserType:
+    """An expat parser that refuses any entity declaration, and any DOCTYPE unless doctype is
+    true. Entity declarations are what entity expansion attacks need. expat fetches no
+    external DTD or entity by itself. Names come as "namespace}local"."""
     parser = xml.parsers.expat.ParserCreate(namespace_separator="}")
     parser.buffer_text = True
+
+    def refuse(*_: object) -> None:
+        raise Refused("an entity declaration" if doctype else "a DOCTYPE")
+
+    parser.EntityDeclHandler = refuse
+    if not doctype:
+        parser.StartDoctypeDeclHandler = refuse
+    return parser
+
+
+def parse_xml(data: bytes, *, doctype: bool) -> ET.Element:
+    """data as an element tree, as ElementTree builds it, parsed by xml_parser(doctype).
+    Raises ET.ParseError for XML that is not well-formed, and Refused."""
+    builder = ET.TreeBuilder()
+    parser = xml_parser(doctype=doctype)
 
     def name(n: str) -> str:
         return "{" + n if "}" in n else n
@@ -94,15 +120,9 @@ def parse_xml(data: bytes, *, doctype: bool) -> ET.Element:
     def end(tag: str) -> None:
         builder.end(name(tag))
 
-    def refuse(*_: object) -> None:
-        raise Refused("an entity declaration" if doctype else "a DOCTYPE")
-
     parser.StartElementHandler = start
     parser.EndElementHandler = end
     parser.CharacterDataHandler = builder.data
-    parser.EntityDeclHandler = refuse
-    if not doctype:
-        parser.StartDoctypeDeclHandler = refuse
     try:
         parser.Parse(data, True)
     except xml.parsers.expat.ExpatError as e:

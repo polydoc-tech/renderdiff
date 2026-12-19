@@ -7,13 +7,11 @@ document needs its own entry.
 """
 
 import json
-import os
 import pathlib
 import re
-import secrets
 from typing import Any
 
-from . import output
+from . import files, output
 from .inputs import id_problem, label, lone_surrogate
 from .model import RANK, DocResult, HarnessError
 
@@ -150,24 +148,12 @@ def ordered(e: dict[str, Any]) -> dict[str, Any]:
 
 def write(path: pathlib.Path, entries: list[dict[str, Any]]) -> None:
     """One stable layout, entries sorted by id, so two pull requests that accept different
-    documents rarely conflict. Written to a temporary file first, so a failure leaves the old
-    file whole."""
+    documents rarely conflict."""
     data = {
         "version": VERSION,
         "entries": [ordered(e) for e in sorted(entries, key=lambda e: (e["id"], e["output"]))],
     }
-    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-    tmp = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
-    # O_EXCL refuses a name that exists, a planted symlink included, so the text never lands
-    # in another file. The mode is the usual 0o666 less the umask.
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        tmp.replace(path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    files.replace(path, [(json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode()])
 
 
 def matches(pattern: str, doc_id: str) -> bool:

@@ -7,23 +7,30 @@ import json
 import pathlib
 import pyexpat
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from importlib.metadata import version
 from typing import Any
 
 import pikepdf
 
-from . import accept, image, output, pdf
+from . import accept, files, image, output, pdf
 from .inputs import label
 from .model import BLOCK, EXIT_DIFF, EXIT_PASS, FAIL_ON, ORDER, DocResult
 from .settings import Settings
-from .text import code, xml_text
+from .text import clip, code, printable, xml_text
 
 SCHEMA = "renderdiff-summary/1"
 VERDICTS = {"pass": "no unaccepted diff", "review": "review needed", "block": "blocked"}
 # The report loads nothing and runs nothing, so a value that escaping ever missed can do
 # neither. Its images are data: URIs and its style is inline.
 CSP = "default-src 'none'; img-src data:; style-src 'unsafe-inline'"
+# summary.md lists at most this many documents, so it fits a pull request comment and a step
+# summary, and each value it quotes is cut to these lengths. GitHub refuses a comment over
+# 65,536 characters.
+MAX_LISTED = 50
+MAX_ID_CHARS = 200
+MAX_QUOTED_CHARS = 300
 
 
 @dataclass
@@ -119,6 +126,10 @@ def summary_json(run: Run) -> dict[str, Any]:
             "max_pixels": run.settings.max_pixels,
             "max_pages": run.settings.max_pages,
             "page_timeout": run.settings.poppler.page_timeout,
+            "max_text_bytes": run.settings.poppler.max_bytes,
+            "max_poppler_memory": run.settings.poppler.max_memory,
+            "max_diff_steps": run.settings.max_diff_steps,
+            "max_decoded_bytes": run.settings.max_decoded_bytes,
         },
         "verdict": run.verdict,
         "exit_code": run.exit_code,
@@ -140,7 +151,16 @@ def side_label(meta: dict[str, str]) -> str:
 
 
 # summary.md is pasted into pull requests and printed to the terminal, and every value below
-# that a document, a file name or results.json supplies goes in as code(value).
+# that a document, a file name or results.json supplies goes in as code(value), cut to a length.
+
+
+def quoted(value: str, limit: int = MAX_QUOTED_CHARS) -> str:
+    """value as a code span of at most limit characters. The fences are one backtick longer
+    than the longest run of backticks in the value, so such a value keeps fewer characters."""
+    keep = limit
+    while len(span := code(clip(value, keep))) > limit:
+        keep = keep * limit // len(span)
+    return span
 
 
 def uncovered_note(r: DocResult) -> str:
@@ -155,29 +175,46 @@ def summary_md(run: Run) -> str:
     lines = [
         f"## Render diff: {VERDICTS[run.verdict]}",
         "",
-        f"Base: {code(side_label(run.base))}. Head: {code(side_label(run.head))}.",
+        f"Base: {quoted(side_label(run.base))}. Head: {quoted(side_label(run.head))}.",
         "",
         "| Class | Documents |",
         "|---|---|",
     ]
     lines += [f"| {c} | {counts[c]} |" for c in ORDER if counts[c]]
-    open_ = [r for r in results if r.open]
-    done = [(r, r.accepted) for r in results if r.accepted is not None]
-    if open_:
-        lines += ["", f"### Needs a decision ({len(open_)})", ""]
-        lines += [
-            f"- {code(r.doc)} **{r.cls}**: {code(first(r))}{uncovered_note(r)}" for r in open_
-        ]
-    if done:
-        lines += ["", f"### Accepted ({len(done)})", ""]
-        lines += [
-            f"- {code(r.doc)} {r.cls}{' (block class accepted)' if r.cls in BLOCK else ''}: "
-            f"{code(accepted['reason'])}"
-            for r, accepted in done
-        ]
-    noted = [r for r in results if r.notes]
-    if noted:
-        lines += ["", "### Notes", ""] + [f"- {code(r.doc)}: {'; '.join(r.notes)}" for r in noted]
+    listed = 0
+
+    def section(title: str, items: list[str]) -> None:
+        """A heading and the items that still fit in MAX_LISTED, the open decisions first."""
+        nonlocal listed
+        if not items:
+            return
+        shown = items[: max(0, MAX_LISTED - listed)]
+        listed += len(shown)
+        lines.extend(["", f"### {title} ({len(items)})", "", *shown])
+        if len(items) > len(shown):
+            lines.append(f"- and {len(items) - len(shown)} more: see report.html or summary.json")
+
+    section(
+        "Needs a decision",
+        [
+            f"- {quoted(r.doc, MAX_ID_CHARS)} **{r.cls}**: {quoted(first(r))}{uncovered_note(r)}"
+            for r in results
+            if r.open
+        ],
+    )
+    section(
+        "Accepted",
+        [
+            f"- {quoted(r.doc, MAX_ID_CHARS)} {r.cls}"
+            f"{' (block class accepted)' if r.cls in BLOCK else ''}: {quoted(r.accepted['reason'])}"
+            for r in results
+            if r.accepted is not None
+        ],
+    )
+    section(
+        "Notes",
+        [f"- {quoted(r.doc, MAX_ID_CHARS)}: {'; '.join(r.notes)}" for r in results if r.notes],
+    )
     if run.stale:
         lines += [
             "",
@@ -213,6 +250,12 @@ def img(data: bytes | None, alt: str) -> str:
     return f'<figure><img alt="{alt}" src="data:image/png;base64,{base64.b64encode(data).decode()}"><figcaption class="muted">{alt}</figcaption></figure>'
 
 
+def e(value: str) -> str:
+    """value escaped for HTML, with control and bidirectional characters replaced as in
+    summary.md, so a line shows in the order it is stored."""
+    return html.escape(printable(value))
+
+
 def badge(r: DocResult) -> str:
     kind = (
         "accepted"
@@ -227,42 +270,45 @@ def badge(r: DocResult) -> str:
 
 
 def report_html(run: Run) -> str:
-    e = html.escape
-    rows: list[str] = []
-    details: list[str] = []
-    for r in run.results:
-        pages = f"{r.base_pages} -> {r.head_pages}" if r.base_pages is not None else ""
-        rows.append(
-            f'<tr><td><a href="#d{len(rows)}">{e(r.doc)}</a></td><td>{badge(r)}</td>'
-            f"<td>{e(', '.join(r.classes))}</td><td>{pages}</td></tr>"
-        )
-        if r.cls == "identical":
-            continue
-        body = [f"<p>{e(f.cls)}: {e(f.message)}</p>" for f in r.findings]
-        body += [f'<p class="muted">Note: {e(n)}</p>' for n in r.notes]
-        if r.accepted:
-            body.append(f"<p>Accepted on {e(r.accepted['date'])}: {e(r.accepted['reason'])}</p>")
-        if r.uncovered:
-            body.append(f"<p>{e(uncovered_note(r).strip(' ()'))}.</p>")
-        if r.text_diff:
-            body.append(f"<pre>{e(r.text_diff)}</pre>")
-        for v in r.visuals:
-            body.append(
-                f'<h4>{e(v.label)}</h4><div class="pages">{img(v.base_png, "base")}'
-                f"{img(v.head_png, 'head')}{img(v.overlay_png, 'changed pixels in red')}</div>"
-            )
-        body.append(f'<p class="muted">Head output {e(str(r.output))}</p>')
-        details.append(
-            f'<details id="d{len(rows) - 1}"><summary>{e(r.doc)} {badge(r)}</summary>{"".join(body)}</details>'
-        )
-    return (
+    return "".join(report_parts(run))
+
+
+def report_parts(run: Run) -> Iterator[str]:
+    """report.html in pieces, so that the page images are never in memory as one string."""
+    yield (
         f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
         f'<meta http-equiv="Content-Security-Policy" content="{CSP}"><title>Render diff</title>'
         f"<style>{CSS}</style></head><body><h1>Render diff: {VERDICTS[run.verdict]}</h1>"
         f"<p>Base: {e(side_label(run.base))}<br>Head: {e(side_label(run.head))}</p>"
-        f"<table><tr><th>Document</th><th>Class</th><th>All classes</th><th>Pages</th></tr>{''.join(rows)}</table>"
-        f"{''.join(details)}</body></html>"
+        "<table><tr><th>Document</th><th>Class</th><th>All classes</th><th>Pages</th></tr>"
     )
+    for n, r in enumerate(run.results):
+        pages = f"{r.base_pages} -> {r.head_pages}" if r.base_pages is not None else ""
+        yield (
+            f'<tr><td><a href="#d{n}">{e(r.doc)}</a></td><td>{badge(r)}</td>'
+            f"<td>{e(', '.join(r.classes))}</td><td>{pages}</td></tr>"
+        )
+    yield "</table>"
+    for n, r in enumerate(run.results):
+        if r.cls == "identical":
+            continue
+        yield f'<details id="d{n}"><summary>{e(r.doc)} {badge(r)}</summary>'
+        yield "".join(f"<p>{e(f.cls)}: {e(f.message)}</p>" for f in r.findings)
+        yield "".join(f'<p class="muted">Note: {e(note)}</p>' for note in r.notes)
+        if r.accepted:
+            yield f"<p>Accepted on {e(r.accepted['date'])}: {e(r.accepted['reason'])}</p>"
+        if r.uncovered:
+            yield f"<p>{e(uncovered_note(r).strip(' ()'))}.</p>"
+        if r.text_diff:
+            yield f"<pre>{chr(10).join(e(line) for line in r.text_diff.split(chr(10)))}</pre>"
+        for v in r.visuals:
+            yield f'<h4>{e(v.label)}</h4><div class="pages">'
+            yield img(v.base_png, "base")
+            yield img(v.head_png, "head")
+            yield img(v.overlay_png, "changed pixels in red")
+            yield "</div>"
+        yield f'<p class="muted">Head output {e(str(r.output))}</p></details>'
+    yield "</body></html>"
 
 
 def findings_text(r: DocResult) -> str:
@@ -307,13 +353,16 @@ def junit_xml(run: Run) -> bytes:
 
 
 def write(out: pathlib.Path, run: Run) -> None:
+    """The report files in out. Each replaces what is there, a symlink included, and never
+    writes through one."""
+    files.check_directory(out, "--out")
     out.mkdir(parents=True, exist_ok=True)
     # ASCII with escapes: findings quote PDF text, and the file is for programs.
     summary = json.dumps(summary_json(run), indent=2) + "\n"
-    (out / "summary.json").write_text(summary, encoding="utf-8")
-    (out / "summary.md").write_text(summary_md(run), encoding="utf-8")
-    (out / "report.html").write_text(report_html(run), encoding="utf-8")
-    (out / "junit.xml").write_bytes(junit_xml(run))
+    files.replace(out / "summary.json", [summary.encode()])
+    files.replace(out / "summary.md", [summary_md(run).encode()])
+    files.replace(out / "report.html", (part.encode() for part in report_parts(run)))
+    files.replace(out / "junit.xml", [junit_xml(run)])
     accept.write(
         out / accept.CANDIDATES,
         [accept.candidate(r, run.base, run.head, run.today) for r in run.results if r.open],

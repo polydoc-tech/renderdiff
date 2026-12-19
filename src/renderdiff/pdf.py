@@ -1,7 +1,8 @@
 """Compare two PDFs layer by layer: bytes, pages, words, fonts, structure, pixels."""
 
+import codecs
 import collections
-import difflib
+import contextlib
 import hashlib
 import io
 import json
@@ -10,16 +11,16 @@ import pathlib
 import re
 import tempfile
 import xml.etree.ElementTree as ET
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Buffer, Iterator, Mapping, Sequence
+from typing import Any, BinaryIO, cast
 
 import pikepdf
 
-from . import output, pixels
+from . import diff, output, pixels
 from .model import DocResult, LimitExceeded, Visual
 from .poppler import Poppler, ToolFailed
-from .settings import Settings
-from .text import Refused, parse_xml, xml_text
+from .settings import MAX_DECODED_BYTES, MAX_DIFF_STEPS, Settings
+from .text import Refused, clip, parse_xml, xml_parser, xml_text
 
 # Part of every hash as well as of the visible output key, so a change to what
 # normalisation removes invalidates old accepted.json entries loudly instead of matching
@@ -75,9 +76,38 @@ RASTER_BATCH_PAGES = 50
 # Chrome-to-Chrome comparisons only.
 LAYOUT_TOLERANCE_PT = 0.5
 MAX_MESSAGES = 5
+# Characters of one item of a message, and of one quoted run of words.
+MAX_ITEM_CHARS = 300
+MAX_QUOTE_CHARS = 100
 MAX_VISUAL_PAGES = 5
 MAX_TEXT_DIFF_LINES = 200
 XHTML = "{http://www.w3.org/1999/xhtml}"
+# pdftotext's XML is read in pieces of this size.
+READ_BYTES = 2**20
+# The most an LZW filter can expand its input: a 12-bit code stands for at most 3,839 bytes
+# (codes 258 to 4095, each one byte longer than an earlier one), 2,559 bytes per input byte.
+# qpdf has no memory limit for its LZW decoder, so a stream with one counts at this size.
+LZW_RATIO = 2560
+# The most the other filters qpdf decodes can expand their input: zlib's 1,032 to 1, a
+# RunLength run of 128 bytes from 2, an ASCII85 "z" of 4 bytes from 1.
+EXPANSION = {
+    "/FlateDecode": 1032,
+    "/RunLengthDecode": 64,
+    "/ASCII85Decode": 4,
+    "/LZWDecode": LZW_RATIO,
+}
+# The short filter names qpdf also decodes in a stream, from PDF 1.7, table 94 (inline images).
+FILTER_NAMES = {
+    "/AHx": "/ASCIIHexDecode",
+    "/A85": "/ASCII85Decode",
+    "/LZW": "/LZWDecode",
+    "/Fl": "/FlateDecode",
+    "/RL": "/RunLengthDecode",
+    "/CCF": "/CCITTFaxDecode",
+    "/DCT": "/DCTDecode",
+}
+# qpdf's memory limits take a 32-bit number.
+QPDF_LIMIT_MAX = 2**32 - 1
 
 # A word and its box: text, xMin, yMin, xMax, yMax.
 Word = tuple[str, float, float, float, float]
@@ -85,6 +115,68 @@ Word = tuple[str, float, float, float, float]
 PageNumbers = dict[tuple[int, int], int]
 # A page as pdfinfo gives it: "<width> x <height> pts, rotated <degrees>", width, height.
 Page = tuple[str, float, float]
+
+
+@contextlib.contextmanager
+def decoding_limit(cap: int) -> Iterator[None]:
+    """qpdf's decoders stop at cap bytes a stream, those that can, until the block ends. A
+    stream past the limit raises LimitExceeded when read, and is written undecoded by a save,
+    with a warning normalised_hash looks for. The limits are process-wide, so the old ones
+    come back afterwards."""
+    n = min(cap, QPDF_LIMIT_MAX)
+    old = pikepdf.settings.set_qpdf_limits(
+        flate_max_memory=n, run_length_max_memory=n, png_max_memory=n, tiff_max_memory=n
+    )
+    try:
+        yield
+    except pikepdf.DataDecodingError as e:
+        if not over_limit(str(e)):
+            raise
+        raise LimitExceeded(
+            "decoded_bytes", cap, f"a stream decodes to more than the decoding cap of {cap} bytes"
+        ) from e
+    finally:
+        pikepdf.settings.set_qpdf_limits(**old)  # type: ignore[arg-type]
+
+
+def over_limit(message: str) -> bool:
+    """Whether qpdf's message says a decoder reached its memory limit."""
+    return "memory limit exceeded" in message.lower()
+
+
+def check_lzw(pdf: pikepdf.Pdf, cap: int) -> None:
+    """Raises LimitExceeded for a stream with an LZW filter that could decode to more than cap
+    bytes: qpdf cannot stop an LZW decoder early."""
+    for obj in pdf.objects:
+        if not isinstance(obj, pikepdf.Stream):
+            continue
+        filters = obj.stream_dict.get("/Filter")
+        given = filters if isinstance(filters, pikepdf.Array) else [filters]
+        names = [FILTER_NAMES.get(str(f), str(f)) for f in given]
+        if "/LZWDecode" not in names:
+            continue
+        most = len(obj.read_raw_bytes())
+        for name in names:
+            most *= EXPANSION.get(name, 1)
+        if most > cap:
+            raise LimitExceeded(
+                "decoded_bytes",
+                cap,
+                f"an LZW stream could decode to {most} bytes, more than the decoding cap of "
+                f"{cap} bytes",
+                value=most,
+            )
+
+
+def decoded(stream: pikepdf.Object) -> bytes:
+    """The decoded data of stream, or its raw data when qpdf cannot decode it. A stream past
+    the decoding limit raises, through decoding_limit."""
+    try:
+        return stream.read_bytes()
+    except pikepdf.PdfError as e:
+        if over_limit(str(e)):
+            raise
+        return stream.read_raw_bytes()
 
 
 def open_pdf(path: pathlib.Path, passwords: list[str]) -> tuple[pikepdf.Pdf, str]:
@@ -109,7 +201,7 @@ def xmp_items(pdf: pikepdf.Pdf, drop: frozenset[str]) -> dict[str, list[str]]:
     """
     if "/Metadata" not in pdf.Root:
         return {}
-    raw = pdf.Root.Metadata.read_bytes()
+    raw = decoded(pdf.Root.Metadata)
     try:
         # XMP has no use for a DOCTYPE, and an entity declaration is how an entity expansion
         # attack starts, so XMP with either compares by its bytes.
@@ -233,9 +325,39 @@ def name_tree_entries(node: pikepdf.Object) -> list[tuple[pikepdf.Object, pikepd
     return out
 
 
-def normalised_hash(path: pathlib.Path, password: str, drop_tool: bool) -> str:
-    """Hash with dates, IDs and serialisation removed; drop_tool also removes Producer and Creator."""
-    with pikepdf.open(path, password=password) as pdf:
+class Hashing(io.RawIOBase):
+    """A file that hashes what is written to it and refuses more than cap bytes."""
+
+    def __init__(self, prefix: bytes, cap: int):
+        self.hash = hashlib.sha256(prefix)
+        self.size = 0
+        self.cap = cap
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: Buffer) -> int:
+        size = memoryview(data).nbytes
+        self.size += size
+        if self.size > self.cap:
+            raise LimitExceeded(
+                "decoded_bytes",
+                self.cap,
+                f"the PDF decodes to more than the decoding cap of {self.cap} bytes",
+                value=self.size,
+            )
+        self.hash.update(data)
+        return size
+
+
+def normalised_hash(
+    path: pathlib.Path, password: str, drop_tool: bool, cap: int = MAX_DECODED_BYTES
+) -> str:
+    """Hash with dates, IDs and serialisation removed; drop_tool also removes Producer and Creator.
+    The file is hashed as qpdf writes it, so it is never in memory as a whole. Raises
+    LimitExceeded when it decodes to more than cap bytes."""
+    with decoding_limit(cap), pikepdf.open(path, password=password) as pdf:
+        check_lzw(pdf, cap)
         # The save below writes the file decrypted, so the encryption settings enter
         # the hash here.
         settings = f"encryption {encryption_label(pdf)}\n".encode()
@@ -260,31 +382,41 @@ def normalised_hash(path: pathlib.Path, password: str, drop_tool: bool) -> str:
                     if isinstance(params, pikepdf.Dictionary) and key in params:
                         del params[key]
         renumber_element_ids(pdf)
-        buf = io.BytesIO()
+        sink = Hashing(NORMALISER + (b"tool\n" if drop_tool else b"") + settings, cap)
+        warned = len(pdf.get_warnings())
         # qpdf renumbers objects in traversal order, so object numbering and object
         # streams drop out. fix_metadata_version would parse the JSON written above as
         # XMP, fail, and replace it with empty XMP.
         pdf.save(
-            buf,
+            cast(BinaryIO, sink),
             static_id=True,
             object_stream_mode=pikepdf.ObjectStreamMode.disable,
             compress_streams=False,
             stream_decode_level=pikepdf.StreamDecodeLevel.generalized,
             fix_metadata_version=False,
         )
-    return hashlib.sha256(
-        NORMALISER + (b"tool\n" if drop_tool else b"") + settings + buf.getvalue()
-    ).hexdigest()
+        # A stream past the decoding limit is written undecoded, with a warning.
+        if any(over_limit(w) for w in pdf.get_warnings()[warned:]):
+            raise LimitExceeded(
+                "decoded_bytes",
+                cap,
+                f"a stream decodes to more than the decoding cap of {cap} bytes",
+            )
+    return sink.hash.hexdigest()
 
 
-def output_of(path: pathlib.Path, passwords: list[str]) -> str:
-    """The output key of one PDF: normalised, or its raw bytes when it cannot be opened."""
+def output_of(path: pathlib.Path, passwords: list[str], cap: int = MAX_DECODED_BYTES) -> str:
+    """The output key of one PDF: normalised, or its raw bytes when it cannot be opened or
+    decodes to more than cap bytes."""
     try:
         pdf, password = open_pdf(path, passwords)
     except (pikepdf.PdfError, pikepdf.PasswordError):
         return output.raw(path.read_bytes())
     pdf.close()
-    return output.digest(output.PDF, normalised_hash(path, password, drop_tool=False))
+    try:
+        return output.digest(output.PDF, normalised_hash(path, password, False, cap))
+    except LimitExceeded:
+        return output.raw(path.read_bytes())
 
 
 def plain(obj: object, depth: int = 0) -> object:
@@ -292,10 +424,7 @@ def plain(obj: object, depth: int = 0) -> object:
     if depth > 8:
         return "..."
     if isinstance(obj, pikepdf.Stream):
-        try:
-            data = obj.read_bytes()
-        except pikepdf.PdfError:
-            data = obj.read_raw_bytes()
+        data = decoded(obj)
         d = {
             str(k): plain(v, depth + 1)
             for k, v in obj.stream_dict.items()
@@ -363,11 +492,7 @@ def describe_action_dict(
     if kind == "/JavaScript":
         js = action.get("/JS")
         data = (
-            js.read_bytes()
-            if isinstance(js, pikepdf.Stream)
-            else bytes(js)
-            if js is not None
-            else b""
+            decoded(js) if isinstance(js, pikepdf.Stream) else bytes(js) if js is not None else b""
         )
         return f"javascript sha256 {hashlib.sha256(data).hexdigest()[:16]}"
     return f"action {kind}"
@@ -459,7 +584,7 @@ def attachments(pdf: pikepdf.Pdf) -> dict[str, str]:
     for name, spec in pdf.attachments.items():
         f = spec.get_file()
         out[name] = (
-            f"sha256 {hashlib.sha256(f.read_bytes()).hexdigest()[:16]}, type {f.mime_type or '-'}, "
+            f"sha256 {hashlib.sha256(decoded(f.obj)).hexdigest()[:16]}, type {f.mime_type or '-'}, "
             f"relationship {spec.obj.get('/AFRelationship', '-')}"
         )
     return out
@@ -539,23 +664,54 @@ def raster_pixels(page: Page) -> int:
     return math.ceil(page[1] * DPI / 72) * math.ceil(page[2] * DPI / 72)
 
 
-def word(el: ET.Element) -> Word:
-    box = el.attrib
-    return (
-        el.text or "",
-        float(box["xMin"]),
-        float(box["yMin"]),
-        float(box["xMax"]),
-        float(box["yMax"]),
-    )
-
-
 def words(path: pathlib.Path, pop: Poppler, pages: int) -> list[list[Word]]:
-    # pdftotext escapes markup in the PDF's text, but passes on control characters that XML
-    # cannot hold, which a PDF's text can map to.
-    text = xml_text(pop.run("pdftotext", "-bbox-layout", str(path), "-", pages=pages))
-    root = parse_xml(text.encode(), doctype=True)
-    return [[word(w) for w in page.iter(XHTML + "word")] for page in root.iter(XHTML + "page")]
+    """The words of each page with their boxes. pdftotext's XML is parsed as it is read, so
+    only the words are kept in memory, not the XML or a tree of it."""
+    out: list[list[Word]] = []
+    box: dict[str, str] | None = None
+    chars: list[str] = []
+    page_tag, word_tag = XHTML[1:] + "page", XHTML[1:] + "word"
+
+    def start(tag: str, attrs: dict[str, str]) -> None:
+        nonlocal box
+        if tag == page_tag:
+            out.append([])
+        elif tag == word_tag:
+            box = attrs
+            chars.clear()
+
+    def data(text: str) -> None:
+        if box is not None:
+            chars.append(text)
+
+    def end(tag: str) -> None:
+        nonlocal box
+        if tag == word_tag and box is not None:
+            if not out:
+                out.append([])
+            out[-1].append(
+                (
+                    "".join(chars),
+                    float(box["xMin"]),
+                    float(box["yMin"]),
+                    float(box["xMax"]),
+                    float(box["yMax"]),
+                )
+            )
+            box = None
+
+    parser = xml_parser(doctype=True)
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.CharacterDataHandler = data
+    utf8 = codecs.getincrementaldecoder("utf-8")("replace")
+    with pop.output("pdftotext", "-bbox-layout", str(path), "-", pages=pages) as f:
+        # pdftotext escapes markup in the PDF's text, but passes on control characters that
+        # XML cannot hold, which a PDF's text can map to.
+        while chunk := f.read(READ_BYTES):
+            parser.Parse(xml_text(utf8.decode(chunk)).encode(), False)
+        parser.Parse(xml_text(utf8.decode(b"", final=True)).encode(), True)
+    return out
 
 
 def fonts(path: pathlib.Path, pop: Poppler, pages: int) -> set[tuple[str, str, str, str]]:
@@ -591,7 +747,8 @@ def struct_tree(path: pathlib.Path, pop: Poppler, pages: int) -> str:
 
 def capped(items: list[str]) -> str:
     more = len(items) - MAX_MESSAGES
-    return "; ".join(items[:MAX_MESSAGES]) + (f"; and {more} more" if more > 0 else "")
+    shown = [clip(item, MAX_ITEM_CHARS) for item in items[:MAX_MESSAGES]]
+    return "; ".join(shown) + (f"; and {more} more" if more > 0 else "")
 
 
 def compare_lists(
@@ -629,15 +786,27 @@ def compare_dicts(
         )
 
 
-def compare_words(res: DocResult, base: list[list[Word]], head: list[list[Word]]) -> None:
+def compare_words(
+    res: DocResult,
+    base: list[list[Word]],
+    head: list[list[Word]],
+    max_steps: int = MAX_DIFF_STEPS,
+) -> None:
     bflat = [(p + 1, w) for p, page in enumerate(base) for w in page]
     hflat = [(p + 1, w) for p, page in enumerate(head) for w in page]
     btext, htext = [w[0] for _, w in bflat], [w[0] for _, w in hflat]
-    ops: Sequence[tuple[str, int, int, int, int]]
-    if btext == htext:
-        ops = [("equal", 0, len(btext), 0, len(htext))]
-    else:
-        ops = difflib.SequenceMatcher(None, btext, htext, autojunk=False).get_opcodes()
+    ops: Sequence[diff.Opcode]
+    try:
+        ops = diff.opcodes(btext, htext, max_steps)
+    except LimitExceeded as e:
+        res.add(
+            "error",
+            "limits",
+            f"the word diff of {len(btext)} and {len(htext)} words went {e}, so the words "
+            "were not compared",
+            data=e.data,
+        )
+        return
     changes: list[str] = []
     moved: list[tuple[float, str]] = []
     repaged: list[str] = []
@@ -647,7 +816,8 @@ def compare_words(res: DocResult, base: list[list[Word]], head: list[list[Word]]
     repaged_pages: set[int] = set()
     for tag, i1, i2, j1, j2 in ops:
         if tag != "equal":
-            old, new = " ".join(btext[i1:i2]), " ".join(htext[j1:j2])
+            old = clip(" ".join(btext[i1:i2]), MAX_QUOTE_CHARS)
+            new = clip(" ".join(htext[j1:j2]), MAX_QUOTE_CHARS)
             page = hflat[j1][0] if j1 < len(hflat) else bflat[i1][0]
             changed_pages.add(page)
             changes.append(
@@ -700,10 +870,41 @@ def compare_words(res: DocResult, base: list[list[Word]], head: list[list[Word]]
         )
 
 
-def text_diff(base: pathlib.Path, head: pathlib.Path, pop: Poppler, pages: tuple[int, int]) -> str:
+def compare_tag_trees(res: DocResult, base: str, head: str, max_steps: int) -> None:
+    if base == head:
+        return
+    a, b = base.splitlines(), head.splitlines()
+    try:
+        ops = diff.opcodes(a, b, max_steps)
+    except LimitExceeded as e:
+        res.add(
+            "error",
+            "limits",
+            f"the tag tree diff of {len(a)} and {len(b)} lines went {e}, so the tag trees were "
+            "not compared",
+            data=e.data,
+        )
+        return
+    removed = [line for tag, i1, i2, _, _ in ops if tag != "equal" for line in a[i1:i2]]
+    added = [line for tag, _, _, j1, j2 in ops if tag != "equal" for line in b[j1:j2]]
+    res.add(
+        "structure",
+        "tags",
+        "tag tree changed: "
+        + capped([f"-{line.strip()}" for line in removed] + [f"+{line.strip()}" for line in added]),
+        data={"removed": len(removed), "added": len(added)},
+    )
+
+
+def text_diff(
+    base: pathlib.Path, head: pathlib.Path, pop: Poppler, pages: tuple[int, int], max_steps: int
+) -> str:
     a = pop.run("pdftotext", "-layout", str(base), "-", pages=pages[0]).splitlines()
     b = pop.run("pdftotext", "-layout", str(head), "-", pages=pages[1]).splitlines()
-    lines = list(difflib.unified_diff(a, b, "base", "head", lineterm="", n=2))
+    try:
+        lines = list(diff.unified(a, b, ("base", "head"), 2, max_steps))
+    except LimitExceeded as e:
+        return f"No text diff: the diff of {len(a)} and {len(b)} lines went {e}."
     if len(lines) > MAX_TEXT_DIFF_LINES:
         lines = [*lines[:MAX_TEXT_DIFF_LINES], f"... {len(lines) - MAX_TEXT_DIFF_LINES} more lines"]
     return "\n".join(lines)
@@ -766,16 +967,21 @@ def compare_raster(
                 if n not in bpng or n not in hpng:
                     raise ToolFailed(f"pdftoppm wrote no image of page {n}")
                 a, b = bpng[n], hpng[n]
-                diff = pixels.compare_files(a, b, 0, settings.max_pixels)
-                if diff.identical:
+                change = pixels.compare_files(a, b, 0, settings.max_pixels)
+                if change.identical:
                     continue
-                changed.append(f"page {n}: {diff.summary}")
+                changed.append(f"page {n}: {change.summary}")
                 pages.append(n)
-                changed_px += diff.changed
-                max_delta = max(max_delta, diff.max_delta)
+                changed_px += change.changed
+                max_delta = max(max_delta, change.max_delta)
                 if len(res.visuals) < MAX_VISUAL_PAGES:
                     res.visuals.append(
-                        Visual(f"page {n}", a.read_bytes(), b.read_bytes(), diff.overlay_png)
+                        Visual(
+                            f"page {n}",
+                            pixels.preview_file(a, settings.max_pixels),
+                            pixels.preview_file(b, settings.max_pixels),
+                            change.overlay_png,
+                        )
                     )
         finally:
             for png in [*bpng.values(), *hpng.values()]:
@@ -803,8 +1009,22 @@ def readable_copy(
 
 def compare(res: DocResult, base: pathlib.Path, head: pathlib.Path, settings: Settings) -> None:
     """A lost attachment named in settings.critical_attachments, matched without case, is a
-    checks finding, the block class, instead of a structure one."""
+    checks finding, the block class, instead of a structure one. A side that decodes to more
+    than settings.max_decoded_bytes is an error on the layer limits."""
+    try:
+        with decoding_limit(settings.max_decoded_bytes):
+            compare_pdfs(res, base, head, settings)
+    except LimitExceeded as e:
+        res.add("error", "limits", str(e), data=e.data)
+        if res.output is None:
+            res.output = output.raw(head.read_bytes())
+
+
+def compare_pdfs(
+    res: DocResult, base: pathlib.Path, head: pathlib.Path, settings: Settings
+) -> None:
     passwords = list(settings.passwords)
+    cap = settings.max_decoded_bytes
     # Findings already made come from results.json, not from the files.
     own = len(res.findings)
     opened = {}
@@ -821,16 +1041,14 @@ def compare(res: DocResult, base: pathlib.Path, head: pathlib.Path, settings: Se
     if "head" not in opened:
         res.output = output.raw(head.read_bytes())
     else:
-        res.output = output.digest(
-            output.PDF, normalised_hash(head, opened["head"][1], drop_tool=False)
-        )
+        res.output = output.digest(output.PDF, normalised_hash(head, opened["head"][1], False, cap))
     if len(opened) < 2:
         for pdf, _ in opened.values():
             pdf.close()
         return
     (bpdf, bpw), (hpdf, hpw) = opened["base"], opened["head"]
     try:
-        if output.digest(output.PDF, normalised_hash(base, bpw, drop_tool=False)) == res.output:
+        if output.digest(output.PDF, normalised_hash(base, bpw, False, cap)) == res.output:
             return
         res.base_pages, res.head_pages = len(bpdf.pages), len(hpdf.pages)
         most = max(res.base_pages, res.head_pages)
@@ -844,7 +1062,7 @@ def compare(res: DocResult, base: pathlib.Path, head: pathlib.Path, settings: Se
             )
             return
         bfacts, hfacts = document_facts(bpdf), document_facts(hpdf)
-        if normalised_hash(base, bpw, drop_tool=True) == normalised_hash(head, hpw, drop_tool=True):
+        if normalised_hash(base, bpw, True, cap) == normalised_hash(head, hpw, True, cap):
             compare_dicts(
                 res,
                 "metadata",
@@ -906,7 +1124,7 @@ def compare_layers(
             "page size or rotation changed: " + capped(list(geo.values())),
             pages=list(geo),
         )
-    compare_words(res, words(base, pop, bpages), words(head, pop, hpages))
+    compare_words(res, words(base, pop, bpages), words(head, pop, hpages), settings.max_diff_steps)
     bf, hf = fonts(base, pop, bpages), fonts(head, pop, hpages)
     if bf != hf:
         res.add(
@@ -926,22 +1144,9 @@ def compare_layers(
         ("tag_attributes", "tags"),
     ):
         compare_lists(res, "structure", layer, key.replace("_", " "), bfacts[key], hfacts[key])
-    bs, hs = struct_tree(base, pop, bpages), struct_tree(head, pop, hpages)
-    if bs != hs:
-        diff = [
-            l
-            for l in difflib.unified_diff(bs.splitlines(), hs.splitlines(), lineterm="", n=0)
-            if l[:1] in "+-" and l[:3] not in ("+++", "---")
-        ]
-        res.add(
-            "structure",
-            "tags",
-            "tag tree changed: " + capped([d.strip() for d in diff]),
-            data={
-                "removed": sum(d.startswith("-") for d in diff),
-                "added": sum(d.startswith("+") for d in diff),
-            },
-        )
+    compare_tag_trees(
+        res, struct_tree(base, pop, bpages), struct_tree(head, pop, hpages), settings.max_diff_steps
+    )
     for key in ("catalog", "rolemap", "info", "xmp"):
         compare_dicts(res, "structure", key, key, bfacts[key], hfacts[key])
     if bfacts["version"] != hfacts["version"]:
@@ -988,7 +1193,7 @@ def compare_layers(
     )
     compare_raster(res, base, head, tmp, (bgeo, hgeo), settings)
     if any(f.cls != "metadata" for f in res.findings[own:]):
-        res.text_diff = text_diff(base, head, pop, (bpages, hpages))
+        res.text_diff = text_diff(base, head, pop, (bpages, hpages), settings.max_diff_steps)
     else:
         res.add(
             "unexplained",

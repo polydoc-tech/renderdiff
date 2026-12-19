@@ -5,6 +5,7 @@ import json
 import re
 import shutil
 import subprocess
+import tomllib
 import xml.etree.ElementTree as ET
 from importlib.metadata import version
 from pathlib import Path
@@ -18,7 +19,8 @@ from renderdiff import accept, inputs, output, pdf, poppler, settings
 from renderdiff.__main__ import main
 from renderdiff.model import LAYERS, ORDER, DocResult, HarnessError
 
-README = Path(__file__).parent.parent / "README.md"
+ROOT = Path(__file__).parent.parent
+README = ROOT / "README.md"
 HEX = "0123456789abcdef" * 4
 
 
@@ -210,6 +212,10 @@ def test_the_readme_gives_the_defaults_of_the_caps():
         "--max-pixels": str(settings.MAX_PIXELS),
         "--max-pages": str(settings.MAX_PAGES),
         "--page-timeout": f"{poppler.PAGE_TIMEOUT:g} seconds",
+        "--max-text-bytes": str(poppler.MAX_TEXT_BYTES),
+        "--max-poppler-memory": str(poppler.MAX_MEMORY_BYTES),
+        "--max-diff-steps": str(settings.MAX_DIFF_STEPS),
+        "--max-decoded-bytes": str(settings.MAX_DECODED_BYTES),
     }
     assert f"at least {poppler.MIN_CALL_SECONDS:g} seconds a call" in section
     assert f"rendered {pdf.RASTER_BATCH_PAGES} at a time" in section
@@ -261,6 +267,7 @@ def test_the_readme_lists_every_data_key_a_finding_carries(tmp_path):
         p.docinfo.Producer = pikepdf.String("another producer")
 
     results.append(compare(FIXTURES / "doc.pdf", edited(tmp_path, "doc.pdf", producer)))
+    results.append(compare(FIXTURES / "pages.pdf", FIXTURES / "pages-shift.pdf", max_pages=1))
     documented = readme_layers()
     seen = set()
     for res in results:
@@ -278,6 +285,7 @@ def test_the_readme_lists_every_data_key_a_finding_carries(tmp_path):
         "read",
         "version",
         "metadata",
+        "limits",
     } <= seen
 
 
@@ -474,3 +482,14 @@ def test_candidates_differ_from_accepted_entries_only_in_the_reason():
     for key in ("$id", "title", "description"):
         acc.pop(key), cand.pop(key)
     assert acc == cand
+
+
+def test_the_build_backend_is_pinned_to_one_version():
+    """The release build runs the backend pyproject.toml names, so a release depends on a
+    version nobody reviewed unless each entry pins one."""
+    requires = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["build-system"][
+        "requires"
+    ]
+    assert requires and all(
+        re.fullmatch(r"[A-Za-z0-9._-]+==[0-9][0-9A-Za-z.]*", r) for r in requires
+    )

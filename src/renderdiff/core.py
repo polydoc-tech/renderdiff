@@ -10,6 +10,10 @@ from .model import DocResult, HarnessError
 from .settings import Settings
 from .text import printable, traceback_text
 
+# report.html holds at most this many bytes of images, whatever the number of documents. A
+# document past it gets a note instead of its images. Each image is a preview of at most
+# pixels.PREVIEW_PIXELS.
+MAX_REPORT_IMAGE_BYTES = 256 * 2**20
 SIZE_NOTE_RATIO = 0.10
 TIME_NOTE_RATIO = 0.5
 TIME_NOTE_SECONDS = 2.0
@@ -27,7 +31,7 @@ def body(e: Entry) -> bytes | None:
     return e.path.read_bytes() if e.path and e.path.exists() else None
 
 
-def head_output(h: Entry | None, passwords: list[str], max_pixels: int) -> str:
+def head_output(h: Entry | None, settings: Settings) -> str:
     """The output key of the head alone, for a document whose pair cannot be compared."""
     if h is None:
         return output.ABSENT
@@ -36,9 +40,9 @@ def head_output(h: Entry | None, passwords: list[str], max_pixels: int) -> str:
     if h.path is None or not h.path.exists():
         return output.MISSING
     if h.kind == "pdf":
-        return pdf.output_of(h.path, passwords)
+        return pdf.output_of(h.path, list(settings.passwords), settings.max_decoded_bytes)
     if h.kind == "image":
-        return image.output_of(h.path, max_pixels)
+        return image.output_of(h.path, settings.max_pixels)
     return output.raw(h.path.read_bytes())
 
 
@@ -50,7 +54,6 @@ def with_entry_passwords(settings: Settings, b: Entry | None, h: Entry | None) -
 
 def compare_entry(doc: str, b: Entry | None, h: Entry | None, settings: Settings) -> DocResult:
     settings = with_entry_passwords(settings, b, h)
-    passwords = list(settings.passwords)
     if b is None or h is None:
         res = DocResult(doc, next(e.kind for e in (h, b) if e is not None))
         res.add(
@@ -59,7 +62,7 @@ def compare_entry(doc: str, b: Entry | None, h: Entry | None, settings: Settings
             f"only in {'head' if b is None else 'base'}",
             data={"sides": ["base" if b is None else "head"]},
         )
-        res.output = head_output(h, passwords, settings.max_pixels)
+        res.output = head_output(h, settings)
         return res
     res = DocResult(doc, h.kind)
     compare_checks(res, b, h)
@@ -73,7 +76,7 @@ def compare_entry(doc: str, b: Entry | None, h: Entry | None, settings: Settings
             )
         elif body(b) != body(h):
             res.add("content", "status", f"the output written with status {h.status} changed")
-        res.output = head_output(h, passwords, settings.max_pixels)
+        res.output = head_output(h, settings)
         return res
     bpath, hpath = b.path, h.path
     if bpath is None or hpath is None or not bpath.exists() or not hpath.exists():
@@ -83,7 +86,7 @@ def compare_entry(doc: str, b: Entry | None, h: Entry | None, settings: Settings
         res.add(
             "error", "presence", f"no output on {' and '.join(missing)}", data={"sides": missing}
         )
-        res.output = head_output(h, passwords, settings.max_pixels)
+        res.output = head_output(h, settings)
         return res
     if res.kind == "pdf":
         pdf.compare(res, bpath, hpath, settings)
@@ -121,7 +124,7 @@ def failed(
     )
     settings = with_entry_passwords(settings, b, h)
     try:
-        res.output = head_output(h, list(settings.passwords), settings.max_pixels)
+        res.output = head_output(h, settings)
     except Exception as again:  # the head cannot be read as its kind either
         if unreadable := input_error(again, h):
             raise unreadable from again
@@ -173,15 +176,33 @@ def compare_sides(base: Side, head: Side, settings: Settings) -> list[DocResult]
     """One result per document. A document that cannot be compared is an error finding of
     its own; only trouble with the run itself, a HarnessError, stops the run."""
     results = []
+    images = 0
     for d in sorted(base.entries.keys() | head.entries.keys()):
         b, h = base.entries.get(d), head.entries.get(d)
         try:
-            results.append(compare_entry(d, b, h, settings))
+            res = compare_entry(d, b, h, settings)
         except HarnessError:
             raise
         except Exception as e:  # one document's failure is its own error
             if unreadable := input_error(e, b, h):
                 raise unreadable from e
             print(f"renderdiff: {printable(d)}: {traceback_text(e)}", file=sys.stderr)
-            results.append(failed(d, b, h, settings, e))
+            res = failed(d, b, h, settings, e)
+        images += keep_images(res, MAX_REPORT_IMAGE_BYTES - images)
+        results.append(res)
     return results
+
+
+def keep_images(res: DocResult, room: int) -> int:
+    """The bytes of res's images, or 0 when they do not fit in room and are dropped."""
+    size = sum(
+        len(png or b"") for v in res.visuals for png in (v.base_png, v.head_png, v.overlay_png)
+    )
+    if size <= room:
+        return size
+    res.visuals = []
+    res.notes.append(
+        f"its images are left out of report.html, which holds at most {MAX_REPORT_IMAGE_BYTES} "
+        "bytes of images"
+    )
+    return 0

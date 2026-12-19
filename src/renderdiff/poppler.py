@@ -1,11 +1,16 @@
 """poppler's programs: found once, by absolute path, and run with a time limit."""
 
+import contextlib
 import os
 import pathlib
 import re
 import subprocess
 import sys
+import tempfile
+import time
+from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import BinaryIO
 
 from .model import HarnessError, LimitExceeded
 
@@ -16,6 +21,17 @@ PROGRAMS = ("pdfinfo", "pdffonts", "pdftotext", "pdftoppm")
 PAGE_TIMEOUT = 5.0
 # Each call gets at least this, so a document of a few pages has time to start.
 MIN_CALL_SECONDS = 60.0
+# The bytes a program may print about one document, on stdout and stderr together. Form
+# XObjects drawn inside each other make a one-page PDF print gigabytes of text. A document of
+# 3,848 pages printed 118 MB with pdftotext -bbox-layout (measured 2026-12-19).
+MAX_TEXT_BYTES = 256 * 2**20
+# The address space each program may use, on Linux only: a page that draws forms inside each
+# other makes pdftotext grow by about 40 MB a second while it prints nothing (850 MB after
+# 20 s, measured 2026-12-19). pdftoppm needs about 4 bytes a pixel of the page it renders.
+MAX_MEMORY_BYTES = 2 * 2**30
+# How often a running program's output is measured. A program can write past the cap by what
+# it writes in this time.
+POLL_SECONDS = 0.05
 INSTALL = {
     "linux": "install poppler-utils with the package manager, such as apt install poppler-utils",
     "darwin": "install it with brew install poppler",
@@ -51,14 +67,21 @@ class Poppler:
     paths: dict[str, pathlib.Path | None]
     page_timeout: float = PAGE_TIMEOUT
     directory: pathlib.Path | None = None
+    max_bytes: int = MAX_TEXT_BYTES
+    max_memory: int = MAX_MEMORY_BYTES
 
     @classmethod
     def find(
-        cls, directory: pathlib.Path | None = None, page_timeout: float = PAGE_TIMEOUT
+        cls,
+        directory: pathlib.Path | None = None,
+        page_timeout: float = PAGE_TIMEOUT,
+        max_bytes: int = MAX_TEXT_BYTES,
+        max_memory: int = MAX_MEMORY_BYTES,
     ) -> "Poppler":
         """directory: look only there; None: the absolute entries of PATH."""
         dirs = search_path(directory)
-        return cls({p: locate(p, dirs) for p in PROGRAMS}, page_timeout, directory)
+        programs = {p: locate(p, dirs) for p in PROGRAMS}
+        return cls(programs, page_timeout, directory, max_bytes, max_memory)
 
     def missing(self) -> HarnessError | None:
         missing = [p for p, path in self.paths.items() if path is None]
@@ -79,30 +102,79 @@ class Poppler:
 
     def run(self, program: str, *args: str, pages: int) -> str:
         """program's stdout. pages: how many pages the call reads, which sets its time limit."""
+        with self.output(program, *args, pages=pages) as out:
+            return out.read().decode("utf-8", "replace")
+
+    @contextlib.contextmanager
+    def output(self, program: str, *args: str, pages: int) -> Iterator[BinaryIO]:
+        """program's stdout as a file, read from the start, for output too large to hold twice.
+        pages: how many pages the call reads, which sets its time limit."""
         path = self.paths[program]
         if path is None:
             raise self.missing() or HarnessError(f"{program} not found")
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            code = self.wait(program, [str(path), *args], pages, out, err)
+            if code:
+                err.seek(0)
+                message = err.read(300).decode("utf-8", "replace")
+                how = f"was stopped by signal {-code}" if code < 0 else "failed"
+                if code < 0 and sys.platform == "linux":
+                    how += f", perhaps at the memory cap of {self.max_memory} bytes"
+                raise ToolFailed(f"{program} {args[0]} {how}: {message}")
+            out.seek(0)
+            yield out
+
+    def wait(
+        self, program: str, command: list[str], pages: int, out: BinaryIO, err: BinaryIO
+    ) -> int:
+        """Runs command into out and err and returns its exit status. Raises LimitExceeded
+        when it runs out of time or prints more than max_bytes."""
         timeout = self.timeout(pages)
+        deadline = time.monotonic() + timeout
         try:
             # An absolute program path and file paths, never a shell.
-            done = subprocess.run(  # noqa: S603
-                [str(path), *args], capture_output=True, check=True, timeout=timeout
-            )
-        except subprocess.TimeoutExpired as e:
-            raise LimitExceeded(
-                "seconds",
-                timeout,
-                f"{program} ran out of time after {timeout:g} s "
-                f"({self.page_timeout:g} s a page for {pages} pages, at least "
-                f"{MIN_CALL_SECONDS:g} s)",
-            ) from e
-        except subprocess.CalledProcessError as e:
-            raise ToolFailed(
-                f"{program} {args[0]} failed: {e.stderr.decode('utf-8', 'replace')[:300]}"
-            ) from e
+            proc = subprocess.Popen(command, stdout=out, stderr=err)  # noqa: S603
         except OSError as e:
-            raise HarnessError(f"{path} cannot run: {e}") from e
-        return done.stdout.decode("utf-8", "replace")
+            raise HarnessError(f"{command[0]} cannot run: {e}") from e
+        try:
+            self.limit_memory(proc.pid)
+            while True:
+                try:
+                    code: int | None = proc.wait(POLL_SECONDS)
+                except subprocess.TimeoutExpired:
+                    code = None
+                printed = os.fstat(out.fileno()).st_size + os.fstat(err.fileno()).st_size
+                if printed > self.max_bytes:
+                    raise LimitExceeded(
+                        "text_bytes",
+                        self.max_bytes,
+                        f"{program} printed more than the text cap of {self.max_bytes} bytes",
+                        value=printed,
+                    )
+                if code is not None:
+                    return code
+                if time.monotonic() > deadline:
+                    raise LimitExceeded(
+                        "seconds",
+                        timeout,
+                        f"{program} ran out of time after {timeout:g} s "
+                        f"({self.page_timeout:g} s a page for {pages} pages, at least "
+                        f"{MIN_CALL_SECONDS:g} s)",
+                    )
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                proc.wait()
+
+    def limit_memory(self, pid: int) -> None:
+        """The address space cap for a program just started, on Linux only: macOS does not
+        enforce RLIMIT_AS, and Windows has no rlimits. In the moment before, the program has
+        only begun to load."""
+        if sys.platform == "linux":
+            import resource
+
+            with contextlib.suppress(ProcessLookupError):
+                resource.prlimit(pid, resource.RLIMIT_AS, (self.max_memory, self.max_memory))
 
     def version(self) -> str | None:
         """The version pdfinfo reports, or None without pdfinfo."""

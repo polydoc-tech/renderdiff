@@ -3,6 +3,8 @@
 from dataclasses import dataclass, field
 from typing import Any
 
+from .text import clip
+
 # Severity order. A document's class is the worst one it hits.
 ORDER = (
     "identical",
@@ -17,6 +19,9 @@ ORDER = (
     "error",
 )
 RANK = {c: i for i, c in enumerate(ORDER)}
+# A finding's message quotes a document, so it gets a bound: summary.md must fit in a pull
+# request comment (65,536 characters), whatever the document holds.
+MAX_MESSAGE_CHARS = 2000
 # unexplained needs a review: the bytes differ for a reason no detector names.
 NO_ACTION = frozenset(ORDER[:2])
 REVIEW = frozenset(ORDER[2:8])
@@ -125,7 +130,9 @@ class DocResult:
             raise ValueError(f"unknown class {cls!r}")
         if layer not in LAYERS:
             raise ValueError(f"unknown layer {layer!r}")
-        self.findings.append(Finding(cls, layer, message, pages, data or {}))
+        self.findings.append(
+            Finding(cls, layer, clip(message, MAX_MESSAGE_CHARS), pages, data or {})
+        )
 
     @property
     def classes(self) -> list[str]:
