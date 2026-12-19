@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.26"]
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -23,7 +23,7 @@ classifiers = [
 ]
 dependencies = [
   "numpy>=2.1",
-  "pikepdf>=10.3",
+  "pikepdf>=10.17",
   "pillow>=11.0",
 ]
 
@@ -80,6 +80,7 @@ module = [
   "test_contracts",
   "test_hostile",
   "test_image",
+  "test_limits",
   "test_main",
   "test_properties",
   "test_pdf",

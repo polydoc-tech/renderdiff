@@ -14,7 +14,7 @@ from importlib.metadata import version
 
 from PIL import Image
 
-from . import accept, core, inputs, poppler, report, settings
+from . import accept, core, files, inputs, poppler, report, settings
 from .model import EXIT_PASS, EXIT_TROUBLE, FAIL_ON, HarnessError
 from .poppler import Poppler
 from .settings import Settings
@@ -112,6 +112,37 @@ def parser() -> argparse.ArgumentParser:
         f"{poppler.MIN_CALL_SECONDS:g} s a call; default {poppler.PAGE_TIMEOUT:g}",
     )
     c.add_argument(
+        "--max-text-bytes",
+        type=positive(int),
+        default=poppler.MAX_TEXT_BYTES,
+        metavar="N",
+        help="the most bytes a poppler program may print about one PDF; "
+        f"default {poppler.MAX_TEXT_BYTES}",
+    )
+    c.add_argument(
+        "--max-poppler-memory",
+        type=positive(int),
+        default=poppler.MAX_MEMORY_BYTES,
+        metavar="N",
+        help="the most bytes of address space a poppler program may use, on Linux only; "
+        f"default {poppler.MAX_MEMORY_BYTES}",
+    )
+    c.add_argument(
+        "--max-diff-steps",
+        type=positive(int),
+        default=settings.MAX_DIFF_STEPS,
+        metavar="N",
+        help=f"the most steps of one word or line diff of a PDF; default {settings.MAX_DIFF_STEPS}",
+    )
+    c.add_argument(
+        "--max-decoded-bytes",
+        type=positive(int),
+        default=settings.MAX_DECODED_BYTES,
+        metavar="N",
+        help="the most bytes a PDF may decode to, its streams included; "
+        f"default {settings.MAX_DECODED_BYTES}",
+    )
+    c.add_argument(
         "--poppler-path",
         type=pathlib.Path,
         metavar="DIR",
@@ -160,6 +191,7 @@ def read_passwords(files: list[pathlib.Path]) -> list[str]:
 
 
 def compare(a: argparse.Namespace) -> int:
+    files.check_directory(a.out, "--out")
     entries = accept.load(a.accepted)
     if a.base.is_file() != a.head.is_file() and a.base.exists() and a.head.exists():
         raise HarnessError("BASE and HEAD must both be files or both be directories")
@@ -172,7 +204,11 @@ def compare(a: argparse.Namespace) -> int:
         critical_attachments=tuple(a.critical_attachment),
         max_pixels=a.max_pixels,
         max_pages=a.max_pages,
-        poppler=Poppler.find(a.poppler_path, a.page_timeout),
+        max_diff_steps=a.max_diff_steps,
+        max_decoded_bytes=a.max_decoded_bytes,
+        poppler=Poppler.find(
+            a.poppler_path, a.page_timeout, a.max_text_bytes, a.max_poppler_memory
+        ),
     )
     if inputs.has_pdf(base, head):
         s.poppler.require()

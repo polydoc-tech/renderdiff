@@ -115,3 +115,27 @@ def test_the_lossy_tolerance_edge(tmp_path, step, expected):
     res = compare(base, head)
     assert res.classes == [expected]
     assert res.findings[0].data["max_delta"] == delta
+
+
+@pytest.mark.parametrize("fmt, kw", [("PNG", {}), ("WEBP", {"lossless": True})])
+def test_an_animated_image_compares_by_its_bytes_so_a_later_frame_counts(tmp_path, fmt, kw):
+    first = pixels("card.png")
+    second = 255 - first
+    second[..., 3] = 255
+    changed = second.copy()
+    changed[10, 10] = [0, 0, 0, 255] if changed[10, 10, 0] > 128 else [255, 255, 255, 255]
+
+    def animation(name, frames):
+        out = tmp_path / name
+        imgs = [Image.fromarray(f) for f in frames]
+        imgs[0].save(out, format=fmt, save_all=True, append_images=imgs[1:], **kw)
+        return out
+
+    base = animation(f"base.{fmt.lower()}", [first, second])
+    head = animation(f"head.{fmt.lower()}", [first, changed])
+    res = compare(base, head)
+    assert res.classes == ["content"] and "the head output is animated" in messages(res, "content")
+    assert res.output == output.raw(head.read_bytes())
+    same = compare(base, base)
+    assert same.classes == ["identical"] and same.output == output.raw(base.read_bytes())
+    assert image.output_of(head, 10**8) == res.output

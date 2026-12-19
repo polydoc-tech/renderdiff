@@ -1,0 +1,363 @@
+"""The caps on work, memory and output that a crafted document could otherwise drive without
+bound: the diff steps, the text poppler prints, the bytes a PDF decodes to, and the images
+report.html holds. Each ends as an error finding on the layer limits, in bounded time."""
+
+import difflib
+import io
+import sys
+import time
+import zlib
+
+import numpy as np
+import pikepdf
+import pytest
+from helpers import FIXTURES, POPPLER, compare
+from hypothesis import given
+from hypothesis import strategies as st
+from PIL import Image
+
+from renderdiff import core, diff, inputs, output, pdf, pixels, poppler
+from renderdiff.model import DocResult, LimitExceeded
+from renderdiff.poppler import Poppler
+from renderdiff.settings import Settings
+
+# Two word lists on which SequenceMatcher takes cubic time: 4,000 words took 183 s.
+CUBIC = (["x", "y"] * 2000, ["x", "x", "y", "y"] * 1000)
+WORDS = st.lists(st.sampled_from("abcd"), max_size=40)
+
+
+def limits(res):
+    return [f for f in res.findings if f.layer == "limits"]
+
+
+def font(p):
+    return p.make_indirect(
+        pikepdf.Dictionary(
+            Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name.Helvetica
+        )
+    )
+
+
+def lines(path, *runs):
+    """A one-page PDF that shows each run on a line of its own."""
+    with pikepdf.new() as p:
+        p.add_blank_page()
+        p.pages[0].Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font(p)))
+        shown = "".join(f"BT /F1 6 Tf 20 {700 - 8 * n} Td ({r}) Tj ET " for n, r in enumerate(runs))
+        p.pages[0].Contents = p.make_stream(shown.encode())
+        p.save(path)
+    return path
+
+
+# The diff cap
+
+
+@given(WORDS, WORDS)
+def test_below_its_cap_the_matcher_is_difflibs(a, b):
+    want = difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+    assert diff.Matcher(a, b, 10**9).get_opcodes() == want
+
+
+@given(WORDS, WORDS)
+def test_the_opcodes_turn_a_into_b(a, b):
+    ops = diff.opcodes(a, b, 10**9)
+    ends = [(0, 0)] + [(i2, j2) for _, _, i2, _, j2 in ops]
+    assert [(i1, j1) for _, i1, _, j1, _ in ops] == ends[:-1]
+    assert ends[-1] == (len(a), len(b))
+    for tag, i1, i2, j1, j2 in ops:
+        assert (tag == "equal") == (a[i1:i2] == b[j1:j2])
+
+
+@given(WORDS, WORDS, st.integers(0, 3))
+def test_the_hunks_are_difflibs(a, b, context):
+    ops = difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+    want = difflib.SequenceMatcher(None, a, b, autojunk=False).get_grouped_opcodes(context)
+    assert list(diff.grouped(ops, context)) == [list(map(tuple, h)) for h in want]
+
+
+@given(WORDS, WORDS, st.integers(0, 3))
+def test_the_unified_diff_is_difflibs_when_the_opcodes_agree(a, b, context):
+    if diff.opcodes(a, b, 10**9) != difflib.SequenceMatcher(None, a, b, False).get_opcodes():
+        return
+    want = difflib.unified_diff(a, b, "base", "head", n=context, lineterm="")
+    assert list(diff.unified(a, b, ("base", "head"), context, 10**9)) == list(want)
+
+
+def test_the_matcher_stops_at_its_cap_in_bounded_time():
+    start = time.monotonic()
+    with pytest.raises(LimitExceeded) as e:
+        diff.Matcher(*CUBIC, cap=10**7).get_opcodes()
+    assert time.monotonic() - start < 5
+    assert e.value.data["limit"] == "diff_steps" and e.value.data["cap"] == 10**7
+    assert e.value.data["value"] > 10**7
+
+
+def test_a_change_in_a_long_text_costs_steps_for_the_change_only():
+    words = [f"w{i % 977}" for i in range(500_000)]
+    changed = [*words[:250_000], "new", *words[250_001:]]
+    ops = diff.opcodes(words, changed, cap=10)
+    assert [op[0] for op in ops] == ["equal", "replace", "equal"]
+
+
+def test_the_word_diff_over_its_cap_is_an_error_and_the_other_layers_still_compare(tmp_path):
+    base = lines(tmp_path / "base.pdf", "x y " * 40, "a b c")
+    head = lines(tmp_path / "head.pdf", "x x y y " * 20, "a b d")
+    res = compare(base, head, max_diff_steps=50)
+    [finding] = limits(res)
+    assert finding.data["limit"] == "diff_steps" and finding.data["cap"] == 50
+    assert "the word diff of 83 and 83 words" in finding.message
+    assert "were not compared" in finding.message
+    assert "raster" in res.classes
+    assert not limits(compare(base, head))
+
+
+def test_the_tag_tree_diff_over_its_cap_is_an_error():
+    res = DocResult("doc", "pdf")
+    pdf.compare_tag_trees(res, "\n".join(CUBIC[0]), "\n".join(CUBIC[1]), 1000)
+    [finding] = res.findings
+    assert (finding.cls, finding.layer, finding.data["limit"]) == ("error", "limits", "diff_steps")
+    assert "the tag tree diff of 4000 and 4000 lines" in finding.message
+
+
+def test_the_tag_tree_diff_lists_removed_and_added_lines():
+    res = DocResult("doc", "pdf")
+    pdf.compare_tag_trees(res, "a\n  b\nc", "a\n  B\nc\nd", 1000)
+    [finding] = res.findings
+    assert finding.message == "tag tree changed: -b; +B; +d"
+    assert finding.data == {"removed": 1, "added": 2}
+
+
+def test_the_text_diff_over_its_cap_says_so(monkeypatch):
+    texts = iter(["\n".join(CUBIC[0]), "\n".join(CUBIC[1])])
+    monkeypatch.setattr(Poppler, "run", lambda self, *a, pages: next(texts))
+    out = pdf.text_diff(FIXTURES / "doc.pdf", FIXTURES / "doc.pdf", POPPLER, (1, 1), 1000)
+    assert (
+        out == "No text diff: the diff of 4000 and 4000 lines went over the diff cap of 1000 steps."
+    )
+
+
+# The text cap
+
+
+def nested_forms(path, depth, fanout):
+    """A one-page PDF whose page draws a Form XObject that draws the one below it fanout
+    times, depth levels down, to a form that shows one word: fanout ** depth words."""
+    with pikepdf.new() as p:
+        p.add_blank_page()
+        f1 = font(p)
+        form = p.make_stream(
+            b"BT /F1 12 Tf 10 10 Td (word) Tj ET",
+            Type=pikepdf.Name.XObject,
+            Subtype=pikepdf.Name.Form,
+            BBox=[0, 0, 600, 800],
+            Resources=pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=f1)),
+        )
+        for _ in range(depth):
+            form = p.make_stream(
+                b"/X Do " * fanout,
+                Type=pikepdf.Name.XObject,
+                Subtype=pikepdf.Name.Form,
+                BBox=[0, 0, 600, 800],
+                Resources=pikepdf.Dictionary(XObject=pikepdf.Dictionary(X=form)),
+            )
+        p.pages[0].Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(X=form))
+        p.pages[0].Contents = p.make_stream(b"/X Do")
+        p.save(path)
+    return path
+
+
+def wordy(path, pages, words):
+    """A PDF of pages that each draw the same form of words at their own places: a few
+    kilobytes that pdftotext prints as about 120 bytes a word."""
+    with pikepdf.new() as p:
+        f1 = font(p)
+        moves = "".join(
+            "(w) Tj " if n == 0 else "-495 -5 Td (w) Tj " if n % 100 == 0 else "5 0 Td (w) Tj "
+            for n in range(words)
+        )
+        form = p.make_stream(
+            f"BT /F1 3 Tf 0 700 Td {moves}ET".encode(),
+            Type=pikepdf.Name.XObject,
+            Subtype=pikepdf.Name.Form,
+            BBox=[0, 0, 612, 792],
+            Resources=pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=f1)),
+        )
+        for _ in range(pages):
+            p.add_blank_page()
+            p.pages[-1].Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(X=form))
+            p.pages[-1].Contents = p.make_stream(b"/X Do")
+        p.save(path)
+    return path
+
+
+def test_a_small_pdf_that_prints_much_text_stops_at_the_text_cap(tmp_path):
+    head = wordy(tmp_path / "head.pdf", pages=100, words=1000)
+    assert head.stat().st_size < 50_000
+    pop = Poppler(POPPLER.paths, max_bytes=2**20)
+    res = compare(FIXTURES / "pages.pdf", head, poppler=pop)
+    [finding] = limits(res)
+    assert finding.data["limit"] == "text_bytes" and finding.data["cap"] == 2**20
+    assert finding.data["value"] > 2**20
+    assert "printed more than the text cap of 1048576 bytes" in finding.message
+    assert not limits(compare(FIXTURES / "pages.pdf", head))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the memory cap is Linux only")
+def test_a_page_of_nested_forms_stops_at_the_memory_cap(tmp_path):
+    head = nested_forms(tmp_path / "head.pdf", depth=7, fanout=10)
+    cap = 512 * 2**20
+    start = time.monotonic()
+    res = compare(FIXTURES / "doc.pdf", head, poppler=Poppler(POPPLER.paths, max_memory=cap))
+    assert time.monotonic() - start < 30
+    [finding] = [f for f in res.findings if f.cls == "error"]
+    assert "perhaps at the memory cap of 536870912 bytes" in finding.message
+    import resource
+
+    # The largest child process this test process has waited for, in KiB on Linux.
+    assert resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024 < cap
+
+
+def test_the_text_cap_stops_a_program_that_never_ends_its_output(tmp_path, monkeypatch):
+    loud = tmp_path / "bin" / "pdftotext"
+    loud.parent.mkdir()
+    loud.write_text("#!/bin/sh\nexec yes renderdiff\n", encoding="utf-8")
+    loud.chmod(0o755)
+    monkeypatch.setattr(poppler, "MIN_CALL_SECONDS", 20.0)
+    pop = Poppler({**POPPLER.paths, "pdftotext": loud}, max_bytes=2**20)
+    start = time.monotonic()
+    with pytest.raises(LimitExceeded) as e:
+        pop.run("pdftotext", "-layout", "x.pdf", "-", pages=1)
+    assert time.monotonic() - start < 10
+    assert e.value.data["limit"] == "text_bytes"
+
+
+def test_a_failed_program_is_the_documents_error_with_its_message(tmp_path):
+    failing = tmp_path / "pdffonts"
+    failing.write_text("#!/bin/sh\necho 'bad xref' >&2\nexit 3\n", encoding="utf-8")
+    failing.chmod(0o755)
+    pop = Poppler({**POPPLER.paths, "pdffonts": failing})
+    with pytest.raises(poppler.ToolFailed, match=r"pdffonts x\.pdf failed: bad xref"):
+        pop.run("pdffonts", "x.pdf", pages=1)
+
+
+def test_words_are_parsed_as_pdftotext_prints_them(monkeypatch):
+    real = pdf.READ_BYTES
+    whole = pdf.words(FIXTURES / "pages.pdf", POPPLER, 3)
+    monkeypatch.setattr(pdf, "READ_BYTES", 7)
+    assert pdf.words(FIXTURES / "pages.pdf", POPPLER, 3) == whole
+    assert real > 7 and len(whole) == 3 and all(whole)
+
+
+# The decoding cap
+
+
+def flate_bomb(p, size):
+    """A stream of size zero bytes, compressed twice: a few hundred bytes on disk."""
+    c = zlib.compressobj(9)
+    data = b"".join(c.compress(b"\0" * 2**20) for _ in range(size // 2**20)) + c.flush()
+    stream = p.make_stream(b"")
+    stream.write(zlib.compress(data, 9), filter=[pikepdf.Name.FlateDecode] * 2)
+    return stream
+
+
+def test_a_stream_that_decodes_past_the_cap_is_an_error_keyed_on_its_bytes(edited):
+    def bomb(p):
+        p.Root.Bomb = flate_bomb(p, 64 * 2**20)
+
+    head = edited("doc.pdf", bomb)
+    res = compare(FIXTURES / "doc.pdf", head, max_decoded_bytes=16 * 2**20)
+    [finding] = limits(res)
+    assert finding.data["limit"] == "decoded_bytes" and finding.data["cap"] == 16 * 2**20
+    assert res.output == output.raw(head.read_bytes())
+    assert pdf.output_of(head, [], 16 * 2**20) == res.output
+    assert not limits(compare(FIXTURES / "doc.pdf", head, max_decoded_bytes=128 * 2**20))
+
+
+def test_many_streams_below_the_cap_still_count_together(edited):
+    def streams(p):
+        p.Root.Many = pikepdf.Array([flate_bomb(p, 2**20) for _ in range(12)])
+
+    res = compare(FIXTURES / "doc.pdf", edited("doc.pdf", streams), max_decoded_bytes=8 * 2**20)
+    [finding] = limits(res)
+    assert finding.data["limit"] == "decoded_bytes" and finding.data["value"] > 8 * 2**20
+
+
+@pytest.mark.parametrize("name", ["/LZWDecode", "/LZW"])
+def test_an_lzw_stream_counts_at_the_most_it_could_decode_to(edited, name):
+    def lzw(p):
+        p.Root.Lzw = p.make_stream(b"")
+        p.Root.Lzw.write(b"\0" * 1000, filter=pikepdf.Name(name))
+
+    # qpdf turns an LZW stream into a Flate one unless the save leaves streams alone.
+    none = pikepdf.StreamDecodeLevel.none
+    head = edited("doc.pdf", lzw, compress_streams=False, stream_decode_level=none)
+    [finding] = limits(compare(FIXTURES / "doc.pdf", head, max_decoded_bytes=2_559_999))
+    assert finding.data == {"limit": "decoded_bytes", "cap": 2_559_999, "value": 2_560_000}
+    assert not limits(compare(FIXTURES / "doc.pdf", head, max_decoded_bytes=2_560_000))
+
+
+def test_a_stream_read_past_the_cap_raises_and_the_limits_come_back(edited):
+    def bomb(p):
+        p.Root.Bomb = flate_bomb(p, 8 * 2**20)
+
+    before = pikepdf.settings.get_qpdf_limits()
+    with pikepdf.open(edited("doc.pdf", bomb)) as p:
+        with pytest.raises(LimitExceeded) as e, pdf.decoding_limit(2**20):
+            pdf.decoded(p.Root.Bomb)
+        assert len(pdf.decoded(p.Root.Bomb)) == 8 * 2**20
+    assert e.value.data == {"limit": "decoded_bytes", "cap": 2**20}
+    assert pikepdf.settings.get_qpdf_limits() == before
+
+
+def test_an_attachment_past_the_cap_is_an_error(edited, monkeypatch):
+    def attach(p):
+        spec = pikepdf.AttachedFileSpec(p, b"x")
+        p.attachments["big.bin"] = spec
+        bomb = flate_bomb(p, 8 * 2**20)
+        p.attachments["big.bin"].obj.EF = pikepdf.Dictionary(F=bomb, UF=bomb)
+
+    head = edited("doc.pdf", attach)
+    # The hash would stop first; this checks the reads that the structure layer makes.
+    monkeypatch.setattr(pdf, "normalised_hash", lambda path, pw, drop, cap: path.name + str(drop))
+    [finding] = limits(compare(FIXTURES / "doc.pdf", head, max_decoded_bytes=2**20))
+    assert finding.data["limit"] == "decoded_bytes"
+
+
+# The images in report.html
+
+
+def test_a_preview_has_at_most_preview_pixels_and_keeps_a_single_changed_pixel():
+    a = np.full((3000, 2500, 4), 255, dtype=np.uint8)
+    b = a.copy()
+    b[1234, 777] = (0, 0, 0, 255)
+    change = pixels.compare_arrays(a, b, 0)
+    assert change.overlay_png
+    with Image.open(io.BytesIO(change.overlay_png)) as overlay:
+        assert overlay.width * overlay.height <= pixels.PREVIEW_PIXELS
+        red = np.asarray(overlay.convert("RGBA"))
+        assert (red == pixels.OVERLAY_RGBA).all(axis=2).sum() == 1
+    with Image.open(io.BytesIO(pixels.preview(a))) as small:
+        assert small.size == (1250, 1500)
+
+
+def test_a_page_small_enough_keeps_its_png(tmp_path):
+    assert pixels.preview_file(FIXTURES / "card.png", 10**8) == (FIXTURES / "card.png").read_bytes()
+
+
+def test_report_images_past_the_run_budget_become_a_note(monkeypatch):
+    monkeypatch.setattr(core, "MAX_REPORT_IMAGE_BYTES", 1)
+    side = {
+        "a.png": inputs.Entry("a.png", FIXTURES / "card.png"),
+        "b.png": inputs.Entry("b.png", FIXTURES / "card.png"),
+    }
+    head = {name: inputs.Entry(name, FIXTURES / "card-tall.png") for name in side}
+    results = core.compare_sides(
+        inputs.Side({}, side), inputs.Side({}, head), Settings(poppler=POPPLER)
+    )
+    assert [r.visuals for r in results] == [[], []]
+    assert all("left out of report.html" in r.notes[0] for r in results)
+    monkeypatch.setattr(core, "MAX_REPORT_IMAGE_BYTES", 10**9)
+    results = core.compare_sides(
+        inputs.Side({}, side), inputs.Side({}, head), Settings(poppler=POPPLER)
+    )
+    assert all(r.visuals and not r.notes for r in results)

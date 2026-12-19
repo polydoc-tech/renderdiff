@@ -11,6 +11,12 @@ from .poppler import Poppler
 MAX_PIXELS = 50_000_000
 # Pages of one PDF.
 MAX_PAGES = 10_000
+# Steps of one word or line diff: about 40 s at most (diff.py says what a step is). A document
+# of 100,000 words with changes spread over it took 1.5 billion steps (measured 2026-12-19).
+MAX_DIFF_STEPS = 1_000_000_000
+# Bytes of one PDF with its streams decoded, which also caps each stream. qpdf holds the
+# stream it decodes in memory. A document of 3,848 pages decodes to 61 MB (measured 2026-12-19).
+MAX_DECODED_BYTES = 2**30
 
 
 @dataclass(frozen=True)
@@ -20,4 +26,6 @@ class Settings:
     critical_attachments: tuple[str, ...] = ()
     max_pixels: int = MAX_PIXELS
     max_pages: int = MAX_PAGES
+    max_diff_steps: int = MAX_DIFF_STEPS
+    max_decoded_bytes: int = MAX_DECODED_BYTES
     poppler: Poppler = field(default_factory=Poppler.find)

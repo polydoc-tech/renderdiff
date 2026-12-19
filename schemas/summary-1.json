@@ -135,7 +135,11 @@
         "critical_attachments",
         "max_pixels",
         "max_pages",
-        "page_timeout"
+        "page_timeout",
+        "max_text_bytes",
+        "max_poppler_memory",
+        "max_diff_steps",
+        "max_decoded_bytes"
       ],
       "properties": {
         "fail_on": {
@@ -177,6 +181,26 @@
           "type": "number",
           "exclusiveMinimum": 0,
           "description": "Seconds a poppler program may take per page it reads."
+        },
+        "max_text_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The text cap: bytes a poppler program may print about one PDF."
+        },
+        "max_poppler_memory": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The memory cap: bytes of address space a poppler program may use, on Linux only."
+        },
+        "max_diff_steps": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The diff cap: steps of one word or line diff of a PDF."
+        },
+        "max_decoded_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The decoding cap: bytes a PDF may decode to, its streams included."
         }
       }
     },

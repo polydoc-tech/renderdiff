@@ -18,7 +18,8 @@ allows, and on poppler 22.12.0.
 renderdiff compare BASE HEAD [--out DIR] [--accepted FILE] [--fail-on review|block|never]
                              [--password PW] [--password-file FILE] [--critical-attachment NAME]
                              [--max-pixels N] [--max-pages N] [--page-timeout SECONDS]
-                             [--poppler-path DIR]
+                             [--max-text-bytes N] [--max-poppler-memory N]
+                             [--max-diff-steps N] [--max-decoded-bytes N] [--poppler-path DIR]
 renderdiff accept OUT --id PATTERN --reason TEXT [--tag TAG] [--accepted FILE]
 ```
 
@@ -38,12 +39,18 @@ e-invoices; names match without case, and the option repeats.
 The output directory gets:
 
 - `report.html`: one row per document, and for each changed document its findings, a text diff,
-  and base, head and changed-pixel images of up to 5 pages. It is self-contained.
+  and base, head and changed-pixel images of up to 5 pages. It is self-contained. Images larger
+  than 4 megapixels are scaled down, and the report holds at most 256 MiB of images: a document
+  past that gets a note instead of its images.
 - `summary.md`: the verdict, counts per class and the open decisions. It is also printed to stdout.
+  It lists at most 50 documents in all, and says how many more each section has. It cuts a
+  quoted value to 300 characters and a document id to 200, in the middle.
 - `summary.json`: the same for programs.
 - `junit.xml`: one test case per document, for CI systems that read JUnit reports.
 - `accept-candidates.json`: one `accepted.json` entry with an empty reason for each unaccepted
   diff. `accept` reads it.
+
+Each file replaces what is in `--out`, a symlink included, and is never written through one.
 
 `accept` moves the candidates of an output directory whose id matches `--id` into
 `accepted.json` (by default in the current directory, created when missing), with the reason
@@ -102,10 +109,24 @@ caps are on by default; raise one with its flag when a document of yours needs i
 | Pixels of a screenshot, or of a PDF page at 100 dpi | 50000000 | `--max-pixels` |
 | Pages of a PDF | 10000 | `--max-pages` |
 | Time a poppler program may take per page it reads, with at least 60 seconds a call | 5 seconds | `--page-timeout` |
+| Bytes a poppler program may print in one call | 268435456 | `--max-text-bytes` |
+| Memory a poppler program may use, in bytes of address space (Linux only) | 2147483648 | `--max-poppler-memory` |
+| Steps of a word, text or tag tree diff | 1000000000 | `--max-diff-steps` |
+| Bytes the streams of a PDF may decode to, one stream and all together | 1073741824 | `--max-decoded-bytes` |
 
 A pair of images at the pixel cap takes about 2.4 GB of memory. A page over the pixel cap is
 refused before poppler renders it. Pages are rendered 50 at a time, and each batch is deleted once
 compared.
+
+A diff at the step cap takes about 40 seconds. Over the cap, the words or the tag tree are not
+compared, and the text diff in `report.html` says why it is missing.
+
+A PDF is decoded by qpdf, which stops a stream at the decoding cap, and the streams count together
+while the normalised PDF is hashed. qpdf cannot stop an LZW stream early, so before decoding, an
+LZW stream counts as the most its filters could make of it: 2,560 bytes for each byte it holds, for
+LZW alone. That check misses an LZW object stream or cross-reference stream: qpdf decodes those
+to find the objects they hold, before the check can see them. A finding's message is cut to 2,000
+characters.
 
 renderdiff runs `pdfinfo`, `pdffonts`, `pdftotext` and `pdftoppm` by absolute path. It looks for
 them only in `--poppler-path` when given, and otherwise in the absolute directories on `PATH`. A
@@ -117,7 +138,8 @@ Input that would make a report unsafe is trouble (exit 2), not a finding:
 
 - a file, or a `results.json`, that leads outside its `BASE` or `HEAD` directory through a
   symlink;
-- a document id with a control character, a line break or a bidirectional control.
+- a document id with a control character, a line break or a bidirectional control;
+- an `--out` that is a symlink, or lies in one below the current directory.
 
 ## Using it safely
 
@@ -196,7 +218,7 @@ The output forms:
 |---|---|
 | `pdf-2:sha256:<hex>` | A PDF after normalisation. |
 | `image-1:sha256:<hex>` | A screenshot's decoded pixels and dimensions. |
-| `bytes:sha256:<hex>` | The raw bytes: any other file, or a file that cannot be read as its kind. |
+| `bytes:sha256:<hex>` | The raw bytes: any other file, an animated image, a PDF past the decoding cap, or a file that cannot be read as its kind. |
 | `error:<status>` | The producing step failed and wrote nothing. |
 | `error:<status>:sha256:<hex>` | The producing step failed; the hash is of what it wrote. |
 | `missing` | The head lists the document, but its output is not there. |
@@ -246,7 +268,7 @@ document's class and output as properties, and for an accepted one the reason an
 | `status` | The status of the producing step, and what a failed step wrote. | `base`, `head` |
 | `checks` | The check verdicts and failing rules in `results.json`. | `check`, `base`, `head`, `fixed`, `new` |
 | `read` | Whether each side can be opened as a PDF or an image, and read by poppler, and whether renderdiff could compare the document at all. | `side`, `exception` |
-| `bytes` | The bytes of a file that is neither a PDF nor an image. | none |
+| `bytes` | The bytes of a file that is neither a PDF nor an image, and of an animated PNG or WebP: the image layers read the first frame only. | none |
 | `hash` | The normalised file, when no other layer names a difference. | `changed_px`, `max_delta`, `tolerance` (screenshots) |
 | `metadata` | Producer and Creator, in the document info and in XMP. | `keys` |
 | `version` | The PDF version in the header. | `base`, `head` |
@@ -267,6 +289,6 @@ document's class and output as properties, and for an accepted one the reason an
 | `format` | A screenshot's image format. | `base`, `head` |
 | `dimensions` | A screenshot's width and height. | `base`, `head` |
 | `pixels` | A screenshot's decoded pixels. | `changed_px`, `max_delta`, `tolerance` |
-| `limits` | The caps in [Limits](#limits): pixels, pages and seconds. | `limit` (`pixels`, `pages` or `seconds`), `cap`, `value`, `side` |
+| `limits` | The caps in [Limits](#limits). | `limit` (`pixels`, `pages`, `seconds`, `text_bytes`, `diff_steps` or `decoded_bytes`), `cap`, `value`, `side` |
 
 Licence: [MIT](LICENSE).
