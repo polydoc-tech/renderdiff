@@ -8,6 +8,7 @@ import os
 import pathlib
 import random
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -21,7 +22,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 from PIL import Image
 
-from renderdiff import core, diff, inputs, output, pdf, pdfread, pixels, poppler
+from renderdiff import core, diff, inputs, output, pdf, pdfread, pixels, poppler, settings
 from renderdiff.model import DocResult, HarnessError, LimitExceeded
 from renderdiff.poppler import Poppler
 from renderdiff.settings import Settings
@@ -33,6 +34,10 @@ WORDS = st.lists(st.sampled_from("abcd"), max_size=40)
 
 def limits(res):
     return [f for f in res.findings if f.layer == "limits"]
+
+
+def first_look(path=FIXTURES / "doc.pdf"):
+    return pdfread.first_look(path, (), 2**30, poppler.call_seconds, settings.MAX_PAGES)
 
 
 def font(p):
@@ -413,21 +418,72 @@ def test_an_lzw_object_or_xref_stream_stops_at_the_cap_outside_renderdiffs_memor
 @pytest.mark.skipif(not pdfread.ISOLATE, reason="the reader runs in a child on Linux only")
 def test_a_reader_that_dies_is_this_documents_error_and_the_next_read_works():
     with pytest.raises(pdfread.ReaderFailed, match="was stopped by signal 6"):
-        pdfread.isolated(os.abort, cap=2**20)
-    look = pdfread.isolated(pdfread.first_look, FIXTURES / "doc.pdf", (), 2**30, cap=2**30)
+        pdfread.isolated(os.abort, cap=2**20, seconds=60)
+    look = first_look()
     assert look.pages == 1
 
 
 @pytest.mark.skipif(not pdfread.ISOLATE, reason="the reader runs in a child on Linux only")
+def test_a_read_that_does_not_end_stops_at_its_time_budget_and_the_next_read_works():
+    """qpdf may loop on a crafted PDF. A sleep stands in for it: the budget is enforced by the
+    kernel, whatever the child is doing."""
+    start = time.monotonic()
+    with pytest.raises(LimitExceeded, match=r"ran out of time after 0\.5 s") as e:
+        pdfread.isolated(time.sleep, 30, cap=2**20, seconds=0.5)
+    assert time.monotonic() - start < 10
+    assert (e.value.data["limit"], e.value.data["cap"]) == ("seconds", 0.5)
+    assert first_look().pages == 1
+
+
+@pytest.mark.skipif(not pdfread.ISOLATE, reason="the reader runs in a child on Linux only")
+def test_a_read_that_runs_out_of_time_is_the_documents_error_on_limits(monkeypatch):
+    monkeypatch.setattr(poppler, "MIN_CALL_SECONDS", 0)
+    head = FIXTURES / "doc-text.pdf"
+    res = compare(FIXTURES / "doc.pdf", head, poppler=Poppler(POPPLER.paths, page_timeout=1e-6))
+    [finding] = limits(res)
+    assert (finding.data["limit"], finding.data["cap"]) == ("seconds", 1e-6)
+    assert "qpdf ran out of time" in finding.message
+    assert res.output == output.raw(head.read_bytes())
+
+
+def test_a_page_count_over_the_cap_does_not_stretch_the_time_for_the_hash(monkeypatch):
+    """A PDF says how many pages it has, so a crafted one could ask for days."""
+    budgets = []
+    real = pdfread.isolated
+
+    def recording(fn, *args, cap, seconds):
+        budgets.append(seconds)
+        return real(fn, *args, cap=cap, seconds=seconds)
+
+    monkeypatch.setattr(pdfread, "isolated", recording)
+    look = pdfread.first_look(FIXTURES / "pages.pdf", (), 2**30, float, max_pages=2)
+    assert look.pages > 2
+    assert budgets == [1, 2]
+
+
+@pytest.mark.skipif(not pdfread.ISOLATE, reason="the reader runs in a child on Linux only")
+def test_the_time_budget_holds_when_renderdiff_starts_with_sigalrm_ignored(monkeypatch):
+    """An ignored signal stays ignored across fork and exec, so the server would inherit it."""
+    monkeypatch.setattr(pdfread, "SERVER", pdfread.Server())
+    old = signal.signal(signal.SIGALRM, signal.SIG_IGN)
+    try:
+        with pytest.raises(LimitExceeded, match="ran out of time"):
+            pdfread.isolated(time.sleep, 30, cap=2**20, seconds=0.5)
+    finally:
+        signal.signal(signal.SIGALRM, old)
+        pdfread.SERVER.stop()
+
+
+@pytest.mark.skipif(not pdfread.ISOLATE, reason="the reader runs in a child on Linux only")
 def test_a_reader_server_that_dies_is_trouble_and_the_next_read_starts_another():
-    pdfread.isolated(pdfread.first_look, FIXTURES / "doc.pdf", (), 2**30, cap=2**30)
+    first_look()
     server = pdfread.SERVER.process
     assert server
     server.kill()
     server.wait()
     with pytest.raises(HarnessError, match="the process that reads PDFs stopped"):
-        pdfread.isolated(pdfread.first_look, FIXTURES / "doc.pdf", (), 2**30, cap=2**30)
-    assert pdfread.isolated(pdfread.first_look, FIXTURES / "doc.pdf", (), 2**30, cap=2**30)
+        first_look()
+    assert first_look()
 
 
 @pytest.mark.skipif(not pdfread.ISOLATE, reason="the reader runs in a child on Linux only")
@@ -436,7 +492,7 @@ def test_the_reader_imports_nothing_from_the_directory_renderdiff_runs_in(tmp_pa
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(pdfread, "SERVER", pdfread.Server())
     try:
-        look = pdfread.isolated(pdfread.first_look, FIXTURES / "doc.pdf", (), 2**30, cap=2**30)
+        look = first_look()
     finally:
         pdfread.SERVER.stop()
     assert look.pages == 1

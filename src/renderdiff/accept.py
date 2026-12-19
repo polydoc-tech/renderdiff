@@ -100,6 +100,8 @@ def apply(results: list[DocResult], entries: list[dict[str, Any]]) -> list[dict[
     An entry accepts only the classes it lists. The same head output can show a new class
     against another base or with other checks (a check verdict that flipped), and that class
     has not been read. Such an entry still holds a reason that applies, so it is not stale.
+    Nor is an entry for a document with an error: its output may be the raw bytes in place of
+    the normalised hash, as after a read that ran out of time, so the run cannot tell.
     """
     by_key = {(e["id"], e["output"]): e for e in entries}
     used = set()
@@ -112,10 +114,11 @@ def apply(results: list[DocResult], entries: list[dict[str, Any]]) -> list[dict[
             r.accepted = e
         else:
             r.uncovered = [c for c in r.classes if c not in e["classes"]]
+    errors = {r.doc for r in results if "error" in r.classes}
     return [
         {"id": e["id"], "output": e["output"], "reason": e["reason"], "cause": cause(e)}
         for key, e in by_key.items()
-        if key not in used
+        if key not in used and e["id"] not in errors
     ]
 
 

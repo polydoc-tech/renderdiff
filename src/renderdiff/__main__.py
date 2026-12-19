@@ -108,8 +108,8 @@ def parser() -> argparse.ArgumentParser:
         type=positive(float),
         default=poppler.PAGE_TIMEOUT,
         metavar="SECONDS",
-        help="the time a poppler program may take per page it reads, and at least "
-        f"{poppler.MIN_CALL_SECONDS:g} s a call; default {poppler.PAGE_TIMEOUT:g}",
+        help="the time a poppler program, or qpdf on Linux, may take per page it reads, and at "
+        f"least {poppler.MIN_CALL_SECONDS:g} s a call; default {poppler.PAGE_TIMEOUT:g}",
     )
     c.add_argument(
         "--max-text-bytes",

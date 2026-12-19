@@ -6,7 +6,8 @@ a file, and an object stream when it first needs an object in it, so their filte
 before any check here can see them. A PDF of 735 KB with an LZW object stream took the process
 to 1 GB that way (measured 2026-12-19). The child that reads one PDF may grow by twice the
 decoding cap and CHILD_BYTES more, and a child that runs out of memory is a document that hit
-the decoding cap. This module loads no numpy: the child is forked from a server process that
+the decoding cap. A child that takes longer than its time budget is ended by SIGALRM, whose
+default action the kernel carries out even while qpdf runs in C++. This module loads no numpy: the child is forked from a server process that
 has loaded this module only, and numpy starts threads, which a fork does not copy.
 """
 
@@ -638,16 +639,33 @@ def document_facts(pdf: pikepdf.Pdf) -> dict[str, Any]:
     }
 
 
-def first_look(path: pathlib.Path, passwords: tuple[str, ...], cap: int) -> Look:
-    """Raises Unreadable, or LimitExceeded when the PDF decodes to more than cap bytes."""
+def opened(path: pathlib.Path, passwords: tuple[str, ...], cap: int) -> tuple[str, int]:
+    """The password that opens the PDF, and its pages as qpdf counts them. Raises Unreadable, or
+    LimitExceeded when the PDF decodes to more than cap bytes."""
     with decoding_limit(cap):
         try:
             pdf, password = open_pdf(path, list(passwords))
         except (pikepdf.PdfError, pikepdf.PasswordError) as e:
             raise Unreadable(str(e)) from e
         with pdf:
-            pages = len(pdf.pages)
-    return Look(password, normalised_hash(path, password, False, cap), pages)
+            return password, len(pdf.pages)
+
+
+def first_look(
+    path: pathlib.Path,
+    passwords: tuple[str, ...],
+    cap: int,
+    timeout: Callable[[int], float],
+    max_pages: int,
+) -> Look:
+    """Raises Unreadable, or LimitExceeded when the PDF decodes to more than cap bytes or a read
+    runs out of time. timeout(pages) is the seconds a read of that many pages may take: opening
+    the PDF and counting its pages may take as long as one page, and the hash as long as its
+    pages, counted up to max_pages, since the PDF says how many it has."""
+    password, pages = isolated(opened, path, passwords, cap, cap=cap, seconds=timeout(1))
+    seconds = timeout(min(pages, max_pages))
+    digest = isolated(normalised_hash, path, password, False, cap, cap=cap, seconds=seconds)
+    return Look(password, digest, pages)
 
 
 def details(path: pathlib.Path, password: str, cap: int, copy: pathlib.Path) -> Details:
@@ -661,16 +679,17 @@ def details(path: pathlib.Path, password: str, cap: int, copy: pathlib.Path) -> 
     return Details(facts, normalised_hash(path, password, True, cap), readable)
 
 
-def isolated[T](fn: Callable[..., T], *args: Any, cap: int) -> T:
+def isolated[T](fn: Callable[..., T], *args: Any, cap: int, seconds: float) -> T:
     """fn(*args), in a child process whose address space may grow by twice the decoding cap,
-    cap, and CHILD_BYTES, when ISOLATE is on. Raises what fn raises of Unreadable,
-    LimitExceeded and OSError, so that an input file that cannot be read stays trouble. A child
-    that runs out of memory raises LimitExceeded on the decoding cap, and one that fails
-    otherwise ReaderFailed."""
+    cap, and CHILD_BYTES, and that may run for seconds, when ISOLATE is on. Raises
+    what fn raises of Unreadable, LimitExceeded and OSError, so that an input file that cannot
+    be read stays trouble. A child that runs out of memory raises LimitExceeded on the decoding
+    cap, one that runs out of time LimitExceeded on seconds, and one that fails otherwise
+    ReaderFailed."""
     if not ISOLATE:
         return fn(*args)
     allowance = 2 * cap + CHILD_BYTES
-    kind, value = SERVER.ask(pickle.dumps((fn, args, allowance)))
+    kind, value = SERVER.ask(pickle.dumps((fn, args, allowance, seconds)))
     if kind == "ok":
         return cast(T, value)
     if kind == "unreadable":
@@ -684,6 +703,10 @@ def isolated[T](fn: Callable[..., T], *args: Any, cap: int) -> T:
             "decoded_bytes",
             cap,
             f"reading the PDF took more memory than the decoding cap of {cap} bytes allows",
+        )
+    if kind == "died" and value == -signal.SIGALRM:
+        raise LimitExceeded(
+            "seconds", seconds, f"qpdf ran out of time after {seconds:g} s reading the PDF"
         )
     if kind == "died":
         how = f"was stopped by signal {-value}" if value < 0 else f"ended with exit code {value}"
@@ -773,9 +796,15 @@ def answer(request: bytes) -> bytes:
         try:
             os.close(receive)
             signal.signal(signal.SIGINT, signal.SIG_DFL)
-            fn, args, allowance = pickle.loads(request)  # noqa: S301 - from renderdiff itself
+            fn, args, allowance, seconds = pickle.loads(request)  # noqa: S301 - from renderdiff
+            # The default action, set here in case renderdiff was started with SIGALRM ignored.
+            signal.signal(signal.SIGALRM, signal.SIG_DFL)
+            signal.setitimer(signal.ITIMER_REAL, seconds)
+            result = run(fn, args, allowance)
+            # A timer that fired during the write would leave a cut reply.
+            signal.setitimer(signal.ITIMER_REAL, 0)
             with os.fdopen(send, "wb") as f:
-                f.write(pickle.dumps(run(fn, args, allowance)))
+                f.write(pickle.dumps(result))
             code = 0
         finally:
             os._exit(code)
@@ -783,7 +812,9 @@ def answer(request: bytes) -> bytes:
     with os.fdopen(receive, "rb") as f:
         reply = f.read()
     _, status = os.waitpid(pid, 0)
-    return reply or pickle.dumps(("died", os.waitstatus_to_exitcode(status)))
+    code = os.waitstatus_to_exitcode(status)
+    # A child stopped by a signal may have written part of its reply.
+    return reply if reply and code >= 0 else pickle.dumps(("died", code))
 
 
 def run(fn: Callable[..., object], args: tuple[Any, ...], allowance: int) -> tuple[str, object]:

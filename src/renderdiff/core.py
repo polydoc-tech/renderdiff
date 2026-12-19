@@ -40,7 +40,13 @@ def head_output(h: Entry | None, settings: Settings) -> str:
     if h.path is None or not h.path.exists():
         return output.MISSING
     if h.kind == "pdf":
-        return pdf.output_of(h.path, list(settings.passwords), settings.max_decoded_bytes)
+        return pdf.output_of(
+            h.path,
+            list(settings.passwords),
+            settings.max_decoded_bytes,
+            settings.poppler.timeout,
+            settings.max_pages,
+        )
     if h.kind == "image":
         return image.output_of(h.path, settings.max_pixels)
     return output.raw(h.path.read_bytes())

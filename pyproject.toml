@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "renderdiff"
-version = "0.1.0.dev0"
+version = "0.1.0"
 description = "Compare two renders of the same PDFs, layer by layer"
 readme = "README.md"
 license = "MIT"

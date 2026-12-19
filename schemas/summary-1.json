@@ -180,7 +180,7 @@
         "page_timeout": {
           "type": "number",
           "exclusiveMinimum": 0,
-          "description": "Seconds a poppler program may take per page it reads."
+          "description": "Seconds a poppler program, or qpdf on Linux, may take per page it reads."
         },
         "max_text_bytes": {
           "type": "integer",
