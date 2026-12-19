@@ -70,9 +70,8 @@ use the control given:
 - **The wrapper.** Puppeteer and Playwright pass command-line flags of their own, and a version
   of either pins its own Chrome. Keep the wrapper's version fixed while you compare two Chrome
   builds, and compare a wrapper upgrade on its own.
-- **Flags that remove variation**, as Chrome's
-  [flags for tools](https://github.com/GoogleChrome/chrome-launcher/blob/main/docs/chrome-flags-for-tools.md)
-  describes them (read 2026-12-19):
+- **Flags that remove variation**, as `docs/chrome-flags-for-tools.md` in Chrome's
+  chrome-launcher project describes them (read 2026-12-19):
   - `--disable-field-trial-config`: no server-side field trials;
   - `--force-color-profile=srgb`: the same colour profile on every host, for screenshots;
   - `--disable-skia-runtime-opts`: no CPU-specific drawing code;
