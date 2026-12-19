@@ -1,0 +1,82 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "renderdiff"
+version = "0.1.0.dev0"
+description = "Compare two renders of the same PDFs, layer by layer"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.13"
+authors = [{ name = "PolyDoc", email = "hello@polydoc.tech" }]
+classifiers = [
+  "Development Status :: 2 - Pre-Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
+  "Topic :: Software Development :: Testing",
+]
+dependencies = []
+
+[project.scripts]
+renderdiff = "renderdiff.__main__:main"
+
+[project.urls]
+Source = "https://github.com/polydoc-tech/renderdiff"
+Changelog = "https://github.com/polydoc-tech/renderdiff/blob/main/CHANGELOG.md"
+Issues = "https://github.com/polydoc-tech/renderdiff/issues"
+
+[dependency-groups]
+dev = [
+  "coverage>=7.18",
+  "mypy>=2.4",
+  "pytest>=9.2",
+  "ruff>=0.17",
+]
+
+[tool.uv]
+# Matches the 3-day minimum release age of the Renovate preset, so a lock refresh cannot
+# pull in a release younger than that, transitive ones included.
+exclude-newer = "3 days"
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests", "/CHANGELOG.md"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+extend-select = ["B", "UP", "SIM", "PTH", "S", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S603"]
+
+[tool.mypy]
+strict = true
+files = ["src", "tests"]
+
+[[tool.mypy.overrides]]
+module = "tests.*"
+disallow_untyped_defs = false
+
+[tool.pytest.ini_options]
+addopts = ["--import-mode=importlib", "-ra", "--strict-markers"]
+testpaths = ["tests"]
+filterwarnings = ["error"]
+
+[tool.coverage.run]
+branch = true
+source = ["renderdiff"]
+# The tests run the installed console script in a subprocess, so the pytest process itself
+# measures nothing; `coverage report` still fails when no subprocess measured anything.
+patch = ["subprocess"]
+disable_warnings = ["module-not-imported", "no-data-collected"]
+
+[tool.coverage.paths]
+source = ["src/renderdiff", "*/site-packages/renderdiff"]
