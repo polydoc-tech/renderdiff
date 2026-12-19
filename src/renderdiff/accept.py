@@ -14,7 +14,7 @@ import secrets
 from typing import Any
 
 from . import output
-from .inputs import label, lone_surrogate
+from .inputs import id_problem, label, lone_surrogate
 from .model import RANK, DocResult, HarnessError
 
 VERSION = 2
@@ -78,6 +78,8 @@ def check(e: object, *, need_reason: bool = True) -> str | None:
         return f"unknown keys {sorted(extra)}"
     if not e["id"]:
         return '"id" must not be empty'
+    if problem := id_problem(e["id"]):
+        return f'"id": {problem}'
     if not output.FORM.fullmatch(e["output"]):
         return '"output" must be one of the forms in the README, such as pdf-2:sha256:<hex>'
     classes = e["classes"]
@@ -185,13 +187,13 @@ def accept(
     tags: list[str],
     accepted: pathlib.Path,
     today: str,
-) -> list[str]:
+) -> list[dict[str, Any]]:
     """Adds the candidates whose id matches a pattern to accepted, with the reason given.
 
     A candidate that an entry of accepted covers already is left alone, so a second run over
     the same output directory never rewrites a reason. An entry for the same id and output
     that lacks a class is replaced: the new one was written with every class in view.
-    Returns the accepted ids."""
+    Returns the new entries, sorted by id."""
     if not reason.strip():
         raise HarnessError("--reason must say why the diff is accepted")
     entries = read(accepted, need_reason=True) if accepted.exists() else []
@@ -208,9 +210,6 @@ def accept(
             raise HarnessError(f"--id {pattern!r} matches no unaccepted document in {out}")
         chosen.update({(c["id"], c["output"]): c for c in hits})
     extra = {"tags": list(dict.fromkeys(tags))} if tags else {}
-    write(
-        accepted,
-        [e for e in entries if (e["id"], e["output"]) not in chosen]
-        + [{**c, "reason": reason, "date": today, **extra} for c in chosen.values()],
-    )
-    return sorted(c["id"] for c in chosen.values())
+    new = [{**c, "reason": reason, "date": today, **extra} for c in chosen.values()]
+    write(accepted, [e for e in entries if (e["id"], e["output"]) not in chosen] + new)
+    return sorted(new, key=lambda e: (e["id"], e["output"]))

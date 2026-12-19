@@ -11,3 +11,4 @@ htmlcov/
 .pytest_cache/
 renderdiff-out/
 .DS_Store
+.hypothesis/

@@ -14,7 +14,7 @@ import pikepdf
 import pytest
 from helpers import FIXTURES, compare, schema, summary, validate
 
-from renderdiff import accept, inputs, output
+from renderdiff import accept, inputs, output, pdf, poppler, settings
 from renderdiff.__main__ import main
 from renderdiff.model import LAYERS, ORDER, DocResult, HarnessError
 
@@ -198,6 +198,35 @@ def readme_layers():
 
 def test_the_readme_lists_every_layer():
     assert set(readme_layers()) == LAYERS
+
+
+def test_the_readme_gives_the_defaults_of_the_caps():
+    section = README.read_text(encoding="utf-8").split("## Limits", 1)[1].split("\n## ", 1)[0]
+    rows = {
+        m[2]: m[1]
+        for m in re.finditer(r"^\| [^|]+ \| ([^|]+) \| `(--[a-z-]+)` \|$", section, re.MULTILINE)
+    }
+    assert rows == {
+        "--max-pixels": str(settings.MAX_PIXELS),
+        "--max-pages": str(settings.MAX_PAGES),
+        "--page-timeout": f"{poppler.PAGE_TIMEOUT:g} seconds",
+    }
+    assert f"at least {poppler.MIN_CALL_SECONDS:g} seconds a call" in section
+    assert f"rendered {pdf.RASTER_BATCH_PAGES} at a time" in section
+    assert f"at {pdf.DPI} dpi" in section
+
+
+def test_the_schemas_refuse_the_ids_the_code_refuses():
+    pattern = schema("accepted-2.json")["$defs"]["entry"]["properties"]["id"]["pattern"]
+    assert schema("candidates-2.json")["$defs"]["entry"]["properties"]["id"]["pattern"] == pattern
+    assert schema("results-1.json")["properties"]["docs"]["propertyNames"]["pattern"] == pattern
+    for n in range(0x3000):
+        c = chr(n)
+        if 0xD800 <= n <= 0xDFFF:
+            continue
+        assert (re.search(pattern, f"a{c}b") is None) == (
+            inputs.id_problem(f"a{c}b") is not None
+        ), hex(n)
 
 
 def edited(tmp_path, name, fn, **save):

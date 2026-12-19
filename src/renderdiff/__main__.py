@@ -5,16 +5,36 @@ The classes, exit codes and file formats are in README.md.
 
 import argparse
 import datetime
+import io
+import math
 import pathlib
 import sys
-import traceback
+from collections.abc import Callable
 from importlib.metadata import version
 
-from . import accept, core, inputs, report
+from PIL import Image
+
+from . import accept, core, inputs, poppler, report, settings
 from .model import EXIT_PASS, EXIT_TROUBLE, FAIL_ON, HarnessError
+from .poppler import Poppler
+from .settings import Settings
+from .text import printable, traceback_text
 
 DEFAULT_OUT = pathlib.Path("renderdiff-out")
 DEFAULT_ACCEPTED = pathlib.Path("accepted.json")
+
+
+def positive[T: (int, float)](kind: Callable[[str], T]) -> Callable[[str], T]:
+    def parse(text: str) -> T:
+        try:
+            value = kind(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
+        if not (math.isfinite(value) and value > 0):
+            raise argparse.ArgumentTypeError(f"{text!r} must be a finite number above 0")
+        return value
+
+    return parse
 
 
 def parser() -> argparse.ArgumentParser:
@@ -43,7 +63,19 @@ def parser() -> argparse.ArgumentParser:
         help="the lowest class tier that fails the run: review (default), block, or never",
     )
     c.add_argument(
-        "--password", action="append", default=[], help="tried on encrypted PDFs; repeatable"
+        "--password",
+        action="append",
+        default=[],
+        help="tried on encrypted PDFs; repeatable; visible to other users of the machine, "
+        "so prefer --password-file",
+    )
+    c.add_argument(
+        "--password-file",
+        action="append",
+        default=[],
+        type=pathlib.Path,
+        metavar="FILE",
+        help="a UTF-8 file of passwords, one per line, tried like --password; repeatable",
     )
     c.add_argument(
         "--critical-attachment",
@@ -52,6 +84,36 @@ def parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help="a PDF attachment whose loss is a checks finding, not a structure one; "
         "matched without case; repeatable",
+    )
+    c.add_argument(
+        "--max-pixels",
+        type=positive(int),
+        default=settings.MAX_PIXELS,
+        metavar="N",
+        help="the most pixels of a screenshot, or of a PDF page at 100 dpi; "
+        f"default {settings.MAX_PIXELS}",
+    )
+    c.add_argument(
+        "--max-pages",
+        type=positive(int),
+        default=settings.MAX_PAGES,
+        metavar="N",
+        help=f"the most pages of a PDF; default {settings.MAX_PAGES}",
+    )
+    c.add_argument(
+        "--page-timeout",
+        type=positive(float),
+        default=poppler.PAGE_TIMEOUT,
+        metavar="SECONDS",
+        help="the time a poppler program may take per page it reads, and at least "
+        f"{poppler.MIN_CALL_SECONDS:g} s a call; default {poppler.PAGE_TIMEOUT:g}",
+    )
+    c.add_argument(
+        "--poppler-path",
+        type=pathlib.Path,
+        metavar="DIR",
+        help="the directory of pdfinfo, pdffonts, pdftotext and pdftoppm; "
+        "default: the absolute directories on PATH",
     )
 
     a = sub.add_parser(
@@ -82,6 +144,18 @@ def parser() -> argparse.ArgumentParser:
     return ap
 
 
+def read_passwords(files: list[pathlib.Path]) -> list[str]:
+    """One password per line. Only the line ending is removed: a password may hold spaces."""
+    out: list[str] = []
+    for f in files:
+        try:
+            text = f.read_text(encoding="utf-8")
+        except (OSError, ValueError) as e:
+            raise HarnessError(f"cannot read --password-file {f}: {e}") from e
+        out += [line.removesuffix("\r") for line in text.split("\n") if line.removesuffix("\r")]
+    return out
+
+
 def compare(a: argparse.Namespace) -> int:
     entries = accept.load(a.accepted)
     if a.base.is_file() != a.head.is_file() and a.base.exists() and a.head.exists():
@@ -90,7 +164,18 @@ def compare(a: argparse.Namespace) -> int:
     if a.base.is_file() and a.head.is_file():
         # Two single files are one document, whatever their names.
         head.entries = {a.base.name: inputs.Entry(a.base.name, a.head)}
-    results = core.compare_sides(base, head, a.password, a.critical_attachment)
+    s = Settings(
+        passwords=(*a.password, *read_passwords(a.password_file)),
+        critical_attachments=tuple(a.critical_attachment),
+        max_pixels=a.max_pixels,
+        max_pages=a.max_pages,
+        poppler=Poppler.find(a.poppler_path, a.page_timeout),
+    )
+    if inputs.has_pdf(base, head):
+        s.poppler.require()
+    # pixels.load refuses what Pillow warns about, so Pillow's limit follows the cap.
+    Image.MAX_IMAGE_PIXELS = s.max_pixels
+    results = core.compare_sides(base, head, s)
     run = report.Run(
         results=results,
         base=base.meta,
@@ -98,7 +183,7 @@ def compare(a: argparse.Namespace) -> int:
         stale=accept.apply(results, entries),
         fail_on=a.fail_on,
         today=datetime.date.today().isoformat(),
-        critical_attachments=a.critical_attachment,
+        settings=s,
     )
     report.write(a.out, run)
     sys.stdout.write(report.summary_md(run))
@@ -106,23 +191,31 @@ def compare(a: argparse.Namespace) -> int:
 
 
 def accept_command(a: argparse.Namespace) -> int:
-    ids = accept.accept(
+    new = accept.accept(
         a.out, a.patterns, a.reason, a.tag, a.accepted, datetime.date.today().isoformat()
     )
-    print(f"{a.accepted}: accepted {len(ids)}: {', '.join(ids)}")
+    # Each entry in full, because OUT may come from somewhere else, such as a CI artifact.
+    print(f"{a.accepted}: accepted {len(new)}, each with the reason given:")
+    for e in new:
+        print(f"  {e['id']}: {', '.join(e['classes'])}; {e['output']}")
     return EXIT_PASS
 
 
 def main(argv: list[str] | None = None) -> int:
+    # The report quotes text in any script, and a terminal or pipe may default to another
+    # encoding (Windows before Python 3.15).
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8")
     # argparse exits 2 on a usage error, which is trouble here too.
     a = parser().parse_args(argv)
     try:
         return compare(a) if a.command == "compare" else accept_command(a)
     except HarnessError as e:
-        print(f"renderdiff: {e}", file=sys.stderr)
+        print(f"renderdiff: {printable(str(e))}", file=sys.stderr)
         return EXIT_TROUBLE
-    except Exception:  # noqa: BLE001 - any crash is trouble, never a verdict
-        traceback.print_exc()
+    except Exception as e:  # noqa: BLE001 - any crash is trouble, never a verdict
+        print(traceback_text(e), file=sys.stderr)
         return EXIT_TROUBLE
 
 

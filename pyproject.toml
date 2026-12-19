@@ -38,7 +38,9 @@ Issues = "https://github.com/polydoc-tech/renderdiff/issues"
 [dependency-groups]
 dev = [
   "coverage>=7.18",
+  "hypothesis>=6.177",
   "jsonschema>=4.26",
+  "markdown-it-py>=4.3",
   "mypy>=2.4",
   "pytest>=9.2",
   "ruff>=0.17",
@@ -76,8 +78,10 @@ module = [
   "test_accept",
   "test_cli",
   "test_contracts",
+  "test_hostile",
   "test_image",
   "test_main",
+  "test_properties",
   "test_pdf",
 ]
 disallow_untyped_defs = false

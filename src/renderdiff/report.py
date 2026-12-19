@@ -5,6 +5,7 @@ import collections
 import html
 import json
 import pathlib
+import pyexpat
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from importlib.metadata import version
@@ -15,9 +16,14 @@ import pikepdf
 from . import accept, image, output, pdf
 from .inputs import label
 from .model import BLOCK, EXIT_DIFF, EXIT_PASS, FAIL_ON, ORDER, DocResult
+from .settings import Settings
+from .text import code, xml_text
 
 SCHEMA = "renderdiff-summary/1"
 VERDICTS = {"pass": "no unaccepted diff", "review": "review needed", "block": "blocked"}
+# The report loads nothing and runs nothing, so a value that escaping ever missed can do
+# neither. Its images are data: URIs and its style is inline.
+CSP = "default-src 'none'; img-src data:; style-src 'unsafe-inline'"
 
 
 @dataclass
@@ -29,7 +35,7 @@ class Run:
     stale: list[dict[str, Any]]
     fail_on: str
     today: str
-    critical_attachments: list[str] = field(default_factory=list)
+    settings: Settings = field(default_factory=Settings)
 
     @property
     def verdict(self) -> str:
@@ -47,8 +53,9 @@ class Run:
         return EXIT_DIFF if any(self.fails(r) for r in self.results) else EXIT_PASS
 
 
-def tool() -> dict[str, Any]:
-    """The versions that decide the output keys and the findings, so a report says what made it."""
+def tool(settings: Settings) -> dict[str, Any]:
+    """The versions that decide the output keys and the findings, so a report says what made
+    it, and the poppler programs it ran."""
     return {
         "name": "renderdiff",
         "version": version("renderdiff"),
@@ -58,8 +65,10 @@ def tool() -> dict[str, Any]:
             "qpdf": pikepdf.__libqpdf_version__,
             "pillow": version("pillow"),
             "numpy": version("numpy"),
-            "poppler": pdf.poppler_version(),
+            "poppler": settings.poppler.version(),
+            "expat": pyexpat.EXPAT_VERSION,
         },
+        "programs": settings.poppler.programs(),
     }
 
 
@@ -100,13 +109,16 @@ def summary_json(run: Run) -> dict[str, Any]:
     counts = collections.Counter(r.cls for r in run.results)
     return {
         "schema": SCHEMA,
-        "tool": tool(),
+        "tool": tool(run.settings),
         "settings": {
             "fail_on": run.fail_on,
             "dpi": pdf.DPI,
             "layout_tolerance_pt": pdf.LAYOUT_TOLERANCE_PT,
             "lossy_channel_tolerance": image.LOSSY_CHANNEL_TOLERANCE,
-            "critical_attachments": sorted(run.critical_attachments),
+            "critical_attachments": sorted(run.settings.critical_attachments),
+            "max_pixels": run.settings.max_pixels,
+            "max_pages": run.settings.max_pages,
+            "page_timeout": run.settings.poppler.page_timeout,
         },
         "verdict": run.verdict,
         "exit_code": run.exit_code,
@@ -127,6 +139,10 @@ def side_label(meta: dict[str, str]) -> str:
     return label(meta) or "unknown"
 
 
+# summary.md is pasted into pull requests and printed to the terminal, and every value below
+# that a document, a file name or results.json supplies goes in as code(value).
+
+
 def uncovered_note(r: DocResult) -> str:
     if not r.uncovered:
         return ""
@@ -139,7 +155,7 @@ def summary_md(run: Run) -> str:
     lines = [
         f"## Render diff: {VERDICTS[run.verdict]}",
         "",
-        f"Base: {side_label(run.base)}. Head: {side_label(run.head)}.",
+        f"Base: {code(side_label(run.base))}. Head: {code(side_label(run.head))}.",
         "",
         "| Class | Documents |",
         "|---|---|",
@@ -149,17 +165,19 @@ def summary_md(run: Run) -> str:
     done = [(r, r.accepted) for r in results if r.accepted is not None]
     if open_:
         lines += ["", f"### Needs a decision ({len(open_)})", ""]
-        lines += [f"- `{r.doc}` **{r.cls}**: {first(r)}{uncovered_note(r)}" for r in open_]
+        lines += [
+            f"- {code(r.doc)} **{r.cls}**: {code(first(r))}{uncovered_note(r)}" for r in open_
+        ]
     if done:
         lines += ["", f"### Accepted ({len(done)})", ""]
         lines += [
-            f"- `{r.doc}` {r.cls}{' (block class accepted)' if r.cls in BLOCK else ''}: "
-            f"{accepted['reason']}"
+            f"- {code(r.doc)} {r.cls}{' (block class accepted)' if r.cls in BLOCK else ''}: "
+            f"{code(accepted['reason'])}"
             for r, accepted in done
         ]
     noted = [r for r in results if r.notes]
     if noted:
-        lines += ["", "### Notes", ""] + [f"- `{r.doc}`: {'; '.join(r.notes)}" for r in noted]
+        lines += ["", "### Notes", ""] + [f"- {code(r.doc)}: {'; '.join(r.notes)}" for r in noted]
     if run.stale:
         lines += [
             "",
@@ -238,22 +256,13 @@ def report_html(run: Run) -> str:
             f'<details id="d{len(rows) - 1}"><summary>{e(r.doc)} {badge(r)}</summary>{"".join(body)}</details>'
         )
     return (
-        f'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Render diff</title>'
+        f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        f'<meta http-equiv="Content-Security-Policy" content="{CSP}"><title>Render diff</title>'
         f"<style>{CSS}</style></head><body><h1>Render diff: {VERDICTS[run.verdict]}</h1>"
         f"<p>Base: {e(side_label(run.base))}<br>Head: {e(side_label(run.head))}</p>"
         f"<table><tr><th>Document</th><th>Class</th><th>All classes</th><th>Pages</th></tr>{''.join(rows)}</table>"
         f"{''.join(details)}</body></html>"
     )
-
-
-def xml_text(text: str) -> str:
-    """XML 1.0 has no form for most control characters, and PDF text can hold them."""
-
-    def allowed(c: str) -> bool:
-        n = ord(c)
-        return c in "\t\n\r" or 0x20 <= n <= 0xD7FF or 0xE000 <= n <= 0xFFFD or n >= 0x10000
-
-    return "".join(c if allowed(c) else chr(0xFFFD) for c in text)
 
 
 def findings_text(r: DocResult) -> str:

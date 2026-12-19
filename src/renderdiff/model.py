@@ -50,6 +50,7 @@ LAYERS = frozenset(
         "format",
         "dimensions",
         "pixels",
+        "limits",
     }
 )
 
@@ -63,6 +64,16 @@ FAIL_ON = {"review": REVIEW | BLOCK, "block": BLOCK, "never": frozenset[str]()}
 
 class HarnessError(Exception):
     """The comparison itself could not run: bad input, bad accepted.json, a tool missing."""
+
+
+class LimitExceeded(Exception):
+    """A document hit a cap on pixels, pages or seconds. That is the document's error."""
+
+    def __init__(self, limit: str, cap: float, message: str, value: float | None = None):
+        super().__init__(message)
+        self.data: dict[str, Any] = {"limit": limit, "cap": cap}
+        if value is not None:
+            self.data["value"] = value
 
 
 @dataclass
