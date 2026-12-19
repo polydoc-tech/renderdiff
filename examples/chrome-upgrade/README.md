@@ -22,8 +22,8 @@ examples/chrome-upgrade/recipe.sh \
   out
 ```
 
-The third argument is a directory for the PDFs and the reports. Options after it go to
-`renderdiff compare`, such as `--accepted accepted.json`.
+The third argument is a new or empty directory for the PDFs and the reports. Options after it
+go to `renderdiff compare`, such as `--accepted accepted.json`.
 
 ## What it finds
 
@@ -42,7 +42,7 @@ recipe exits 1. Once the diff is read and found correct, accept it and run the r
 ```sh
 renderdiff accept out/report --id nl.pdf \
   --reason 'Chrome 159 capitalises Dutch "ij" as "IJ", as CSS Text 3 asks.'
-examples/chrome-upgrade/recipe.sh BASE_CHROME HEAD_CHROME out --accepted accepted.json
+examples/chrome-upgrade/recipe.sh BASE_CHROME HEAD_CHROME out-2 --accepted accepted.json
 ```
 
 It exits 0.

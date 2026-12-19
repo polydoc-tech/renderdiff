@@ -233,7 +233,9 @@ lacks.
 
 renderdiff compares, and your pipeline renders: a job renders base and head with the two
 renderer versions, then runs `renderdiff compare`. On GitHub Actions, the steps after the
-rendering can be:
+rendering can be as below. Until renderdiff is on PyPI, install it from a checkout instead (see
+[Install](#install)). Commit an `accepted.json` before the first run: with no entries, it reads
+`{"version": 2, "entries": []}`.
 
 ```yaml
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
