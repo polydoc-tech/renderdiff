@@ -246,6 +246,37 @@ def test_xmp_with_a_doctype_and_no_entity_compares_by_its_bytes(edited):
     assert "(XMP with a DOCTYPE or an entity declaration)" in messages(res, "structure")
 
 
+def metadata_drawn_on_the_page(path, text):
+    """One stream that is both the catalog's /Metadata and a Form XObject the page draws. As XMP
+    it is only a volatile element, which normalises to nothing; as a content stream it shows text.
+    """
+    pdf = pikepdf.new()
+    pdf.add_blank_page(page_size=(612, 792))
+    font = pikepdf.Dictionary(Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1)
+    font.BaseFont = pikepdf.Name.Helvetica
+    shown = pdf.make_stream(
+        b'<xmpMM:History xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/">'
+        b"BT /F1 24 Tf 72 700 Td (" + text + b") Tj ET</xmpMM:History>",
+        Type=pikepdf.Name.XObject,
+        Subtype=pikepdf.Name.Form,
+        BBox=[0, 0, 612, 792],
+        Resources=pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font)),
+    )
+    page = pdf.pages[0]
+    page.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(X0=shown))
+    page.Contents = pdf.make_stream(b"q /X0 Do Q")
+    pdf.Root.Metadata = shown
+    pdf.save(path, fix_metadata_version=False)
+    return path
+
+
+def test_a_metadata_stream_the_page_also_draws_keeps_its_bytes_in_the_hash(tmp_path):
+    base = metadata_drawn_on_the_page(tmp_path / "base.pdf", b"Pay to IBAN CH00 1111")
+    head = metadata_drawn_on_the_page(tmp_path / "head.pdf", b"Pay to IBAN XX99 6666")
+    assert pdf.output_of(base, []) != pdf.output_of(head, [])
+    assert "content" in compare(base, head).classes
+
+
 def test_the_xml_parser_refuses_entities_and_a_doctype_where_none_belongs():
     with pytest.raises(text.Refused):
         text.parse_xml(b'<!DOCTYPE x [<!ENTITY e "x">]><x>&e;</x>', doctype=True)
@@ -541,6 +572,24 @@ def test_a_results_json_file_takes_its_kind_from_its_own_name_not_a_symlink_targ
     code, out = run(tmp_path, tmp_path / "base", tmp_path / "head")
     (doc,) = summary(out)["docs"]
     assert (code, doc["kind"], doc["classes"]) == (0, "pdf", ["identical"])
+
+
+def test_a_crash_on_one_document_prints_its_id_without_a_workflow_command(
+    tmp_path, capsys, monkeypatch
+):
+    name = "##[stop-commands]x.pdf"
+    for label in ("base", "head"):
+        (tmp_path / label).mkdir()
+        shutil.copy(FIXTURES / "doc.pdf", tmp_path / label / name)
+
+    def crash(*args):
+        raise RuntimeError("broke")
+
+    monkeypatch.setattr(core, "compare_entry", crash)
+    code, out = run(tmp_path, tmp_path / "base", tmp_path / "head")
+    err = capsys.readouterr().err
+    assert code == 1 and summary(out)["docs"][0]["classes"] == ["error"]
+    assert "stop-commands]x.pdf" in err and "##[" not in err
 
 
 def test_a_results_json_that_leads_outside_is_trouble(tmp_path, capsys):

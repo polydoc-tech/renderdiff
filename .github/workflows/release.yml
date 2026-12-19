@@ -58,9 +58,9 @@ jobs:
           fetch-depth: 0 # the check below needs main's history
           persist-credentials: false
 
-      # A tag runs this file as of the tag's commit, so this check does not stop an edited
-      # copy. The `release` environment's tag policy and PyPI's Trusted Publisher, which names
-      # that environment, do.
+      # A tag runs this file as of the tag's commit, so an edited copy can leave this check out.
+      # The environment's tag policy matches the tag's name, not its commit. What stops an
+      # edited copy is who may push a v*.*.* tag at all: the repository's tag ruleset.
       - name: The tag is on main, and pyproject.toml and CHANGELOG.md have its version
         if: ${{ needs.gate.outputs.release == 'true' }}
         run: |
@@ -126,8 +126,8 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-publish
       cancel-in-progress: false
-    # GitHub starts the job only when the ref matches this environment's tag policy, and PyPI
-    # accepts a token only from a run in it.
+    # GitHub starts the job only when the ref's name matches this environment's tag policy, and
+    # PyPI accepts a token only from a run in it.
     environment: release
     permissions:
       id-token: write # Trusted Publishing

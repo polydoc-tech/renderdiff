@@ -48,6 +48,8 @@ XMP_VOLATILE = frozenset(
 )
 # An attached file's /Params carry the time it was attached.
 VOLATILE_PARAMS = ("/CreationDate", "/ModDate")
+# What Stream.write() drops or recomputes when it replaces a stream's data.
+STREAM_ENCODING_KEYS = ("/Length", "/Filter", "/DecodeParms")
 XMP_TOOL = frozenset({f"{{{PDFNS}}}Producer", f"{{{XAP}}}CreatorTool", "{adobe:ns:meta/}xmptk"})
 # Elements that only group properties. XMP paths start below them.
 XMP_WRAPPERS = frozenset({"{adobe:ns:meta/}xmpmeta", f"{{{RDF}}}RDF", f"{{{RDF}}}Description"})
@@ -243,7 +245,12 @@ def normalised_hash(path: pathlib.Path, password: str, drop_tool: bool) -> str:
                     del pdf.docinfo[key]
         if "/Metadata" in pdf.Root:
             items = xmp_items(pdf, XMP_VOLATILE | (XMP_TOOL if drop_tool else frozenset()))
-            pdf.Root.Metadata.write(json.dumps(items, sort_keys=True).encode())
+            # A new stream, not the old one rewritten: a page may draw the same stream, and its
+            # bytes must stay in the hash there. The old one drops out of the save when nothing
+            # else uses it.
+            old = pdf.Root.Metadata.stream_dict
+            keys = {k: v for k, v in old.items() if k not in STREAM_ENCODING_KEYS}
+            pdf.Root.Metadata = pdf.make_stream(json.dumps(items, sort_keys=True).encode(), keys)
         if "/ID" in pdf.trailer:
             del pdf.trailer["/ID"]
         for spec in pdf.attachments.values():

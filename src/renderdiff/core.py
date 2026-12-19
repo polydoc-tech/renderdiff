@@ -8,7 +8,7 @@ from . import image, output, pdf
 from .inputs import Entry, Side
 from .model import DocResult, HarnessError
 from .settings import Settings
-from .text import traceback_text
+from .text import printable, traceback_text
 
 SIZE_NOTE_RATIO = 0.10
 TIME_NOTE_RATIO = 0.5
@@ -182,6 +182,6 @@ def compare_sides(base: Side, head: Side, settings: Settings) -> list[DocResult]
         except Exception as e:  # one document's failure is its own error
             if unreadable := input_error(e, b, h):
                 raise unreadable from e
-            print(f"renderdiff: {d}: {traceback_text(e)}", file=sys.stderr)
+            print(f"renderdiff: {printable(d)}: {traceback_text(e)}", file=sys.stderr)
             results.append(failed(d, b, h, settings, e))
     return results
