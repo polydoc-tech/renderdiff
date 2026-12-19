@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/polydoc-tech/renderdiff/main/schemas/results-1.json",
+  "title": "renderdiff results.json, version 1",
+  "description": "Optional, in a side's directory: labels for the side and, per document, how its producing step went. renderdiff also refuses a file path that leaves the directory, which a JSON Schema cannot express.",
+  "type": "object",
+  "required": [
+    "docs"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1,
+      "description": "Optional."
+    },
+    "meta": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Free labels for the side, such as {\"renderer\": \"chrome 159.0\"}."
+    },
+    "docs": {
+      "type": "object",
+      "propertyNames": {
+        "minLength": 1
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/doc"
+      },
+      "description": "Keyed by document id."
+    }
+  },
+  "$defs": {
+    "doc": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "file": {
+          "type": "string",
+          "description": "The output, relative to the directory. Absent when the step wrote none.",
+          "minLength": 1
+        },
+        "status": {
+          "type": [
+            "integer",
+            "string"
+          ],
+          "description": "The status of the producing step: 200 or absent is success, anything else a failure."
+        },
+        "seconds": {
+          "type": "number",
+          "minimum": 0,
+          "description": "How long the step took."
+        },
+        "password": {
+          "type": "string",
+          "description": "Opens an encrypted PDF output."
+        },
+        "checks": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/check"
+          },
+          "description": "Verdicts of other checks, keyed by check name."
+        }
+      }
+    },
+    "check": {
+      "type": "object",
+      "required": [
+        "passed"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "passed": {
+          "type": "boolean"
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The ids of the rules that failed."
+        }
+      }
+    }
+  }
+}

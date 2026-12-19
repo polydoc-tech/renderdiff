@@ -6,10 +6,9 @@ import pathlib
 import numpy as np
 from PIL import UnidentifiedImageError
 
-from . import pixels
+from . import output, pixels
 from .model import DocResult, Visual
 
-NORMALISER = b"renderdiff-image-1\n"
 # A renderer's JPEG and WebP encoders change between versions (Chrome's do), so their noise
 # is not a change. A channel difference at or below this counts as noise. Provisional: set
 # from Chrome-to-Chrome comparisons only. WebP counts as lossy whatever its mode, because the
@@ -19,43 +18,64 @@ LOSSY_CHANNEL_TOLERANCE = 16
 
 
 def pixel_hash(arr: np.ndarray) -> str:
-    return hashlib.sha256(NORMALISER + f"{arr.shape}\n".encode() + arr.tobytes()).hexdigest()
+    prefix = f"renderdiff-{output.IMAGE}\n{arr.shape}\n".encode()
+    return hashlib.sha256(prefix + arr.tobytes()).hexdigest()
+
+
+def output_of(path: pathlib.Path) -> str:
+    """The output key of one screenshot: its pixels, or its raw bytes when it cannot be read."""
+    try:
+        arr, _ = pixels.load(path)
+    except (UnidentifiedImageError, OSError):
+        return output.raw(path.read_bytes())
+    return output.digest(output.IMAGE, pixel_hash(arr))
 
 
 def compare(res: DocResult, base: pathlib.Path, head: pathlib.Path) -> None:
     loaded = {}
-    for label, path in (("base", base), ("head", head)):
+    for side, path in (("base", base), ("head", head)):
         try:
-            loaded[label] = pixels.load(path)
+            loaded[side] = pixels.load(path)
         except (UnidentifiedImageError, OSError) as e:
-            res.add("error", f"the {label} output is not a readable image: {e}")
+            res.add(
+                "error",
+                "read",
+                f"the {side} output is not a readable image: {e}",
+                data={"side": side},
+            )
     if "head" not in loaded:
-        res.head_hash = "error:unreadable"
+        res.output = output.raw(head.read_bytes())
         return
     harr, hfmt = loaded["head"]
-    if "base" not in loaded:
-        res.head_hash = "error:base-unreadable"
-        return
-    res.head_hash = pixel_hash(harr)
-    if base.read_bytes() == head.read_bytes():
+    res.output = output.digest(output.IMAGE, pixel_hash(harr))
+    if "base" not in loaded or base.read_bytes() == head.read_bytes():
         return
     barr, bfmt = loaded["base"]
     if bfmt != hfmt:
-        res.add("structure", f"image format {bfmt} -> {hfmt}")
+        res.add(
+            "structure",
+            "format",
+            f"image format {bfmt} -> {hfmt}",
+            data={"base": bfmt, "head": hfmt},
+        )
     if barr.shape != harr.shape:
         res.add(
             "layout",
+            "dimensions",
             f"image size {barr.shape[1]}x{barr.shape[0]} -> {harr.shape[1]}x{harr.shape[0]}",
+            data={"base": [barr.shape[1], barr.shape[0]], "head": [harr.shape[1], harr.shape[0]]},
         )
         res.visuals.append(Visual("screenshot", pixels.png_bytes(barr), pixels.png_bytes(harr)))
         return
     lossy = bfmt in LOSSY_FORMATS or hfmt in LOSSY_FORMATS
-    diff = pixels.compare_arrays(barr, harr, LOSSY_CHANNEL_TOLERANCE if lossy else 0)
+    tolerance = LOSSY_CHANNEL_TOLERANCE if lossy else 0
+    diff = pixels.compare_arrays(barr, harr, tolerance)
+    data = {"changed_px": diff.changed, "max_delta": diff.max_delta, "tolerance": tolerance}
     if diff.identical:
         if not res.findings:
-            res.add("unexplained", f"the bytes differ, decoded {diff.summary}")
+            res.add("unexplained", "hash", f"the bytes differ, decoded {diff.summary}", data=data)
         return
-    res.add("raster", diff.summary)
+    res.add("raster", "pixels", diff.summary, data=data)
     res.visuals.append(
         Visual("screenshot", pixels.png_bytes(barr), pixels.png_bytes(harr), diff.overlay_png)
     )

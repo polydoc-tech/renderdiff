@@ -1,0 +1,431 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/polydoc-tech/renderdiff/main/schemas/summary-1.json",
+  "title": "renderdiff summary.json, renderdiff-summary/1",
+  "description": "The result of one compare run. Within renderdiff-summary/1 a key, a layer or a data key may be added, so a consumer ignores what it does not know. Removing or renaming a key, or changing its meaning, makes renderdiff-summary/2.",
+  "type": "object",
+  "required": [
+    "schema",
+    "tool",
+    "settings",
+    "verdict",
+    "exit_code",
+    "base",
+    "head",
+    "counts",
+    "docs",
+    "stale"
+  ],
+  "properties": {
+    "schema": {
+      "const": "renderdiff-summary/1"
+    },
+    "tool": {
+      "type": "object",
+      "required": [
+        "name",
+        "version",
+        "normalisers",
+        "dependencies"
+      ],
+      "properties": {
+        "name": {
+          "const": "renderdiff"
+        },
+        "version": {
+          "type": "string"
+        },
+        "normalisers": {
+          "type": "object",
+          "required": [
+            "pdf",
+            "image"
+          ],
+          "properties": {
+            "pdf": {
+              "type": "string"
+            },
+            "image": {
+              "type": "string"
+            }
+          }
+        },
+        "dependencies": {
+          "type": "object",
+          "required": [
+            "pikepdf",
+            "qpdf",
+            "pillow",
+            "numpy",
+            "poppler"
+          ],
+          "properties": {
+            "pikepdf": {
+              "type": "string"
+            },
+            "qpdf": {
+              "type": "string"
+            },
+            "pillow": {
+              "type": "string"
+            },
+            "numpy": {
+              "type": "string"
+            },
+            "poppler": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "null when pdfinfo was not found."
+            }
+          }
+        }
+      }
+    },
+    "settings": {
+      "type": "object",
+      "required": [
+        "fail_on",
+        "dpi",
+        "layout_tolerance_pt",
+        "lossy_channel_tolerance",
+        "critical_attachments"
+      ],
+      "properties": {
+        "fail_on": {
+          "enum": [
+            "review",
+            "block",
+            "never"
+          ]
+        },
+        "dpi": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "layout_tolerance_pt": {
+          "type": "number",
+          "minimum": 0
+        },
+        "lossy_channel_tolerance": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "critical_attachments": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "verdict": {
+      "enum": [
+        "pass",
+        "review",
+        "block"
+      ],
+      "description": "The worst tier among the documents with no decision, whatever fail_on is."
+    },
+    "exit_code": {
+      "enum": [
+        0,
+        1
+      ],
+      "description": "What the run exited with. Exit code 2 writes no summary."
+    },
+    "base": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "The base side's meta from its results.json."
+    },
+    "head": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "The head side's meta from its results.json."
+    },
+    "counts": {
+      "type": "object",
+      "required": [
+        "identical",
+        "metadata",
+        "unexplained",
+        "raster",
+        "layout",
+        "content",
+        "fonts",
+        "structure",
+        "checks",
+        "error"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "identical": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "metadata": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unexplained": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "raster": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "layout": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "content": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fonts": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "structure": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "checks": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "error": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "description": "Documents per class."
+    },
+    "docs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/doc"
+      }
+    },
+    "stale": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/stale"
+      }
+    }
+  },
+  "$defs": {
+    "class": {
+      "enum": [
+        "identical",
+        "metadata",
+        "unexplained",
+        "raster",
+        "layout",
+        "content",
+        "fonts",
+        "structure",
+        "checks",
+        "error"
+      ],
+      "description": "In severity order; a document's class is the worst one it hits."
+    },
+    "output": {
+      "type": "string",
+      "pattern": "^(?:(?:pdf|image)-[1-9][0-9]*|bytes):sha256:[0-9a-f]{64}$|^error:[A-Za-z0-9_.-]+(?::sha256:[0-9a-f]{64})?$|^missing$|^absent$",
+      "description": "The head output: <normaliser>:sha256:<hex> (pdf-N, image-N, or bytes for the raw bytes), error:<status> or error:<status>:sha256:<hex> when the producing step failed, missing when the head lists the document but its output is not there, or absent when the head does not have the document."
+    },
+    "doc": {
+      "type": "object",
+      "required": [
+        "id",
+        "kind",
+        "class",
+        "classes",
+        "open",
+        "output",
+        "accepted",
+        "uncovered_classes",
+        "findings",
+        "notes",
+        "base_pages",
+        "head_pages"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "enum": [
+            "pdf",
+            "image",
+            "other"
+          ]
+        },
+        "class": {
+          "$ref": "#/$defs/class"
+        },
+        "classes": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/class"
+          }
+        },
+        "open": {
+          "type": "boolean",
+          "description": "The diff needs a decision and has none."
+        },
+        "output": {
+          "$ref": "#/$defs/output"
+        },
+        "accepted": {
+          "description": "The accepted.json entry that accepts this document, or null.",
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "required": [
+                "reason",
+                "date",
+                "tags"
+              ],
+              "properties": {
+                "reason": {
+                  "type": "string"
+                },
+                "date": {
+                  "type": "string"
+                },
+                "tags": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "uncovered_classes": {
+          "description": "When an accepted.json entry names this output but not all of its classes: the classes it lacks. Otherwise null.",
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/class"
+              }
+            }
+          ]
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/finding"
+          }
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "base_pages": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "head_pages": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "finding": {
+      "type": "object",
+      "required": [
+        "class",
+        "layer",
+        "pages",
+        "data",
+        "message"
+      ],
+      "properties": {
+        "class": {
+          "$ref": "#/$defs/class"
+        },
+        "layer": {
+          "type": "string",
+          "pattern": "^[a-z]+$",
+          "description": "The detector that found it. The README lists the layers of this version."
+        },
+        "pages": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "The pages concerned, when the layer knows them."
+        },
+        "data": {
+          "type": "object",
+          "description": "Counts and values of the finding. The README lists the keys per layer."
+        },
+        "message": {
+          "type": "string",
+          "description": "For people. A program reads class, layer, pages and data instead."
+        }
+      }
+    },
+    "stale": {
+      "type": "object",
+      "required": [
+        "id",
+        "output",
+        "reason",
+        "cause"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "output": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "cause": {
+          "enum": [
+            "no-match",
+            "normaliser"
+          ],
+          "description": "normaliser: made with a normaliser this version does not use. no-match: no document has that output."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/polydoc-tech/renderdiff/main/schemas/candidates-2.json",
+  "title": "renderdiff accept-candidates.json, version 2",
+  "description": "One accepted.json entry for each unaccepted diff of a compare run, with an empty reason. renderdiff accept reads it.",
+  "type": "object",
+  "required": [
+    "version",
+    "entries"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 2
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/entry"
+      }
+    }
+  },
+  "$defs": {
+    "class": {
+      "enum": [
+        "identical",
+        "metadata",
+        "unexplained",
+        "raster",
+        "layout",
+        "content",
+        "fonts",
+        "structure",
+        "checks",
+        "error"
+      ],
+      "description": "In severity order; a document's class is the worst one it hits."
+    },
+    "output": {
+      "type": "string",
+      "pattern": "^(?:(?:pdf|image)-[1-9][0-9]*|bytes):sha256:[0-9a-f]{64}$|^error:[A-Za-z0-9_.-]+(?::sha256:[0-9a-f]{64})?$|^missing$|^absent$",
+      "description": "The head output: <normaliser>:sha256:<hex> (pdf-N, image-N, or bytes for the raw bytes), error:<status> or error:<status>:sha256:<hex> when the producing step failed, missing when the head lists the document but its output is not there, or absent when the head does not have the document."
+    },
+    "entry": {
+      "type": "object",
+      "required": [
+        "id",
+        "output",
+        "classes",
+        "reason",
+        "date"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The document id: its path relative to the side's directory, or its key in results.json."
+        },
+        "output": {
+          "$ref": "#/$defs/output"
+        },
+        "classes": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/class"
+          }
+        },
+        "reason": {
+          "const": "",
+          "description": "Empty: renderdiff accept fills it in."
+        },
+        "date": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Free labels."
+        },
+        "context": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Free strings, such as the versions of the two sides."
+        }
+      }
+    }
+  }
+}

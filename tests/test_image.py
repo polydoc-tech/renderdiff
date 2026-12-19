@@ -1,9 +1,11 @@
+import re
+
 import numpy as np
 import pytest
 from helpers import FIXTURES, compare, messages
 from PIL import Image
 
-from renderdiff import image
+from renderdiff import image, output
 
 
 def save(tmp_path, name, arr, **kw):
@@ -19,7 +21,8 @@ def pixels(name, mode="RGBA"):
 
 def test_the_same_file_is_identical():
     res = compare(FIXTURES / "card.png", FIXTURES / "card.png")
-    assert res.classes == ["identical"] and len(res.head_hash or "") == 64
+    assert res.classes == ["identical"]
+    assert re.fullmatch(r"image-1:sha256:[0-9a-f]{64}", res.output or "")
 
 
 def test_a_png_reencode_is_unexplained(tmp_path):
@@ -27,7 +30,7 @@ def test_a_png_reencode_is_unexplained(tmp_path):
     assert head.read_bytes() != (FIXTURES / "card.png").read_bytes()
     res = compare(FIXTURES / "card.png", head)
     assert res.classes == ["unexplained"]
-    assert res.head_hash == compare(FIXTURES / "card.png", FIXTURES / "card.png").head_hash
+    assert res.output == compare(FIXTURES / "card.png", FIXTURES / "card.png").output
 
 
 def test_one_changed_png_pixel_is_raster(tmp_path):
@@ -91,6 +94,8 @@ def test_unreadable_images_are_errors(tmp_path):
     broken = tmp_path / "broken.png"
     broken.write_bytes(b"not an image")
     head_broken = compare(FIXTURES / "card.png", broken)
-    assert head_broken.cls == "error" and head_broken.head_hash == "error:unreadable"
+    assert head_broken.cls == "error" and head_broken.output == output.raw(b"not an image")
+    # An unreadable base: the key is the head's own output, so the entry accepts that output.
     base_broken = compare(broken, FIXTURES / "card.png")
-    assert base_broken.cls == "error" and base_broken.head_hash == "error:base-unreadable"
+    assert base_broken.classes == ["error"]
+    assert base_broken.output == compare(FIXTURES / "card.png", FIXTURES / "card.png").output

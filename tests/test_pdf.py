@@ -1,12 +1,18 @@
 """Each pair must come back as exactly its class. The fixtures are real Chrome renders
 (tests/fixtures/provenance.json); the edits below change one thing each with pikepdf."""
 
+import re
+
 import pikepdf
 import pytest
 from helpers import FIXTURES, compare, messages
 
-from renderdiff import pdf
+from renderdiff import output, pdf
 from renderdiff.model import DocResult
+
+
+def is_pdf_output(value):
+    return re.fullmatch(r"pdf-2:sha256:[0-9a-f]{64}", value or "") is not None
 
 
 def first_struct_element(pdf_, kind):
@@ -94,7 +100,7 @@ def test_two_renders_of_the_same_html_are_identical():
     assert (FIXTURES / "doc.pdf").read_bytes() != (FIXTURES / "doc-again.pdf").read_bytes()
     res = compare(FIXTURES / "doc.pdf", FIXTURES / "doc-again.pdf")
     assert res.classes == ["identical"]
-    assert len(res.head_hash or "") == 64
+    assert is_pdf_output(res.output)
 
 
 def test_a_resave_with_object_streams_is_identical(edited):
@@ -387,7 +393,7 @@ def test_a_nested_xmp_value_is_structure(edited):
         "rdf:li > {http://www.aiim.org/pdfa/ns/schema#}schema ['Factur-X PDFA Extension Schema'] -> "
         "['Another schema']" in messages(res, "structure")
     )
-    assert res.head_hash != compare(base, base).head_hash
+    assert res.output != compare(base, base).output
 
 
 def add_to_element(kind, key, value):
@@ -468,7 +474,7 @@ def test_a_poppler_failure_is_this_documents_error(edited, monkeypatch):
     res = compare(FIXTURES / "doc.pdf", FIXTURES / "doc-text.pdf")
     assert res.cls == "error"
     assert "poppler cannot read one side: pdffonts" in messages(res, "error")
-    assert len(res.head_hash or "") == 64
+    assert res.output == compare(FIXTURES / "doc-text.pdf", FIXTURES / "doc-text.pdf").output
 
 
 @pytest.mark.parametrize(
@@ -542,18 +548,32 @@ def test_changed_permissions_are_structure(edited):
     )
 
 
-def test_no_password_that_opens_the_head_is_error(edited):
+def test_no_password_that_opens_the_head_is_error_keyed_on_its_bytes(edited):
     head = edited("doc.pdf", **encrypt())
     for passwords in ([], ["wrong"]):
         res = compare(FIXTURES / "doc.pdf", head, passwords)
-        assert res.cls == "error" and res.head_hash == "error:unreadable"
+        assert res.cls == "error" and res.output == output.raw(head.read_bytes())
 
 
-def test_an_unreadable_base_is_error_with_a_base_hash(tmp_path):
+def test_an_unreadable_head_is_keyed_on_its_bytes(tmp_path):
+    outputs = set()
+    for n, data in enumerate((b"not a pdf", b"not a pdf either")):
+        broken = tmp_path / f"broken-{n}.pdf"
+        broken.write_bytes(data)
+        res = compare(FIXTURES / "doc.pdf", broken)
+        assert res.cls == "error" and res.output == output.raw(data)
+        outputs.add(res.output)
+    assert len(outputs) == 2
+
+
+def test_an_unreadable_base_is_error_keyed_on_the_heads_output(tmp_path):
     broken = tmp_path / "broken.pdf"
     broken.write_bytes(b"not a pdf")
-    res = compare(broken, FIXTURES / "doc.pdf")
-    assert res.cls == "error" and res.head_hash == "error:base-unreadable"
+    for head in ("doc.pdf", "doc-text.pdf"):
+        res = compare(broken, FIXTURES / head)
+        assert res.classes == ["error"]
+        assert res.output == compare(FIXTURES / head, FIXTURES / head).output
+        assert is_pdf_output(res.output)
 
 
 # Thresholds at their edges.

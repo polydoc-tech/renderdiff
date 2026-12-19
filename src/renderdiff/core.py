@@ -1,11 +1,9 @@
 """Pair the documents of two sides and compare each pair."""
 
-import hashlib
 import pathlib
-import re
 from collections.abc import Collection
 
-from . import image, pdf
+from . import image, output, pdf
 from .inputs import Entry, Side
 from .model import DocResult
 
@@ -18,20 +16,27 @@ def ok(status: int | str | None) -> bool:
     return status is None or status == 200
 
 
+def shown(status: int | str | None) -> str:
+    return "none" if status is None else str(status)
+
+
 def body(e: Entry) -> bytes | None:
     return e.path.read_bytes() if e.path and e.path.exists() else None
 
 
-def slug(status: int | str | None) -> str:
-    return re.sub(r"[^\w.-]+", "-", str(status)).strip("-") or "unknown"
-
-
-def error_hash(e: Entry) -> str:
-    """error:<status>, plus the body's hash when there is one, so an accepted error
-    response stops matching when its body changes."""
-    data = body(e)
-    digest = f":{hashlib.sha256(data).hexdigest()}" if data is not None else ""
-    return f"error:{slug(e.status)}{digest}"
+def head_output(h: Entry | None, passwords: list[str]) -> str:
+    """The output key of the head alone, for a document whose pair cannot be compared."""
+    if h is None:
+        return output.ABSENT
+    if not ok(h.status):
+        return output.error(h.status, body(h))
+    if h.path is None or not h.path.exists():
+        return output.MISSING
+    if h.kind == "pdf":
+        return pdf.output_of(h.path, passwords)
+    if h.kind == "image":
+        return image.output_of(h.path)
+    return output.raw(h.path.read_bytes())
 
 
 def compare_entry(
@@ -41,40 +46,51 @@ def compare_entry(
     passwords: list[str],
     critical_attachments: Collection[str] = (),
 ) -> DocResult:
+    tried = [e.password for e in (h, b) if e is not None and e.password] + passwords
     if b is None or h is None:
         res = DocResult(doc, next(e.kind for e in (h, b) if e is not None))
-        res.add("error", f"only in {'head' if b is None else 'base'}")
-        res.head_hash = f"error:{'missing' if h is None else 'new'}"
+        res.add(
+            "error",
+            "presence",
+            f"only in {'head' if b is None else 'base'}",
+            data={"sides": ["base" if b is None else "head"]},
+        )
+        res.output = head_output(h, tried)
         return res
     res = DocResult(doc, h.kind)
     compare_checks(res, b, h)
     if not (ok(b.status) and ok(h.status)):
         if b.status != h.status:
-            res.add("error", f"status {b.status} -> {h.status}")
+            res.add(
+                "error",
+                "status",
+                f"status {shown(b.status)} -> {shown(h.status)}",
+                data={"base": b.status, "head": h.status},
+            )
         elif body(b) != body(h):
-            res.add("content", f"the {h.status} response body changed")
-        res.head_hash = error_hash(h) if not ok(h.status) else f"error:base-{slug(b.status)}"
+            res.add("content", "status", f"the output written with status {h.status} changed")
+        res.output = head_output(h, tried)
         return res
-    if b.path is None or h.path is None or not b.path.exists() or not h.path.exists():
+    bpath, hpath = b.path, h.path
+    if bpath is None or hpath is None or not bpath.exists() or not hpath.exists():
         missing = [
-            label
-            for label, e in (("base", b), ("head", h))
-            if e.path is None or not e.path.exists()
+            label for label, p in (("base", bpath), ("head", hpath)) if not p or not p.exists()
         ]
-        res.add("error", f"no output on {' and '.join(missing)}")
-        res.head_hash = "error:missing" if "head" in missing else "error:base-missing"
+        res.add(
+            "error", "presence", f"no output on {' and '.join(missing)}", data={"sides": missing}
+        )
+        res.output = head_output(h, tried)
         return res
     if res.kind == "pdf":
-        tried = [p for p in (h.password, b.password) if p] + passwords
-        pdf.compare(res, b.path, h.path, tried, critical_attachments)
+        pdf.compare(res, bpath, hpath, tried, critical_attachments)
     elif res.kind == "image":
-        image.compare(res, b.path, h.path)
+        image.compare(res, bpath, hpath)
     else:
-        data = h.path.read_bytes()
-        res.head_hash = hashlib.sha256(data).hexdigest()
-        if b.path.read_bytes() != data:
-            res.add("content", "the bytes differ")
-    notes(res, b.path, h.path, b.seconds, h.seconds)
+        data = hpath.read_bytes()
+        res.output = output.raw(data)
+        if bpath.read_bytes() != data:
+            res.add("content", "bytes", "the bytes differ")
+    notes(res, bpath, hpath, b.seconds, h.seconds)
     return res
 
 
@@ -82,15 +98,23 @@ def compare_checks(res: DocResult, b: Entry, h: Entry) -> None:
     for name in sorted(b.checks.keys() | h.checks.keys()):
         bc, hc = b.checks.get(name), h.checks.get(name)
         if bc is None or hc is None:
-            res.add("checks", f"check {name} only on {'head' if bc is None else 'base'}")
-        elif bc.get("passed") != hc.get("passed"):
-            res.add("checks", f"{name}: passed {bc.get('passed')} -> {hc.get('passed')}")
-        elif sorted(bc.get("rules", [])) != sorted(hc.get("rules", [])):
-            brules, hrules = set(bc.get("rules", [])), set(hc.get("rules", []))
+            side = "head" if bc is None else "base"
+            res.add("checks", "checks", f"check {name} only on {side}", data={"check": name})
+        elif bc["passed"] != hc["passed"]:
             res.add(
                 "checks",
-                f"{name}: rules no longer failing {sorted(brules - hrules)}, "
-                f"newly failing {sorted(hrules - brules)}",
+                "checks",
+                f"{name}: passed {bc['passed']} -> {hc['passed']}",
+                data={"check": name, "base": bc["passed"], "head": hc["passed"]},
+            )
+        elif sorted(bc.get("rules", [])) != sorted(hc.get("rules", [])):
+            brules, hrules = set(bc.get("rules", [])), set(hc.get("rules", []))
+            fixed, new = sorted(brules - hrules), sorted(hrules - brules)
+            res.add(
+                "checks",
+                "checks",
+                f"{name}: rules no longer failing {fixed}, newly failing {new}",
+                data={"check": name, "fixed": fixed, "new": new},
             )
 
 

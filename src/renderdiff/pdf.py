@@ -15,12 +15,13 @@ from typing import Any
 
 import pikepdf
 
-from . import pixels
+from . import output, pixels
 from .model import DocResult, HarnessError, Visual
 
-# Part of every hash, so a change to what normalisation removes invalidates old
-# accepted.json entries loudly instead of matching them by accident.
-NORMALISER = b"renderdiff-pdf-2\n"
+# Part of every hash as well as of the visible output key, so a change to what
+# normalisation removes invalidates old accepted.json entries loudly instead of matching
+# them by accident.
+NORMALISER = f"renderdiff-{output.PDF}\n".encode()
 VOLATILE_INFO = ("/CreationDate", "/ModDate")
 TOOL_INFO = ("/Producer", "/Creator")
 XAP, XAPMM, PDFNS = (
@@ -49,7 +50,16 @@ XMP_TOOL = frozenset({f"{{{PDFNS}}}Producer", f"{{{XAP}}}CreatorTool", "{adobe:n
 XMP_WRAPPERS = frozenset({"{adobe:ns:meta/}xmpmeta", f"{{{RDF}}}RDF", f"{{{RDF}}}Description"})
 # Namespace URIs contain slashes, so path steps are joined with this.
 XMP_STEP = " > "
-CATALOG_KEYS = ("/Lang", "/MarkInfo", "/ViewerPreferences", "/OutputIntents", "/PageLabels")
+CATALOG_KEYS = (
+    "/Lang",
+    "/MarkInfo",
+    "/ViewerPreferences",
+    "/OutputIntents",
+    "/PageLabels",
+    # A /Version here overrides the header's; /Extensions declares extension levels.
+    "/Version",
+    "/Extensions",
+)
 # Element entries that pdfinfo -struct does not print.
 STRUCT_ATTRIBUTES = ("/Alt", "/ActualText", "/Lang", "/E", "/T")
 DPI = 100
@@ -83,6 +93,17 @@ def run(*cmd: str) -> str:
         raise ToolFailed(
             f"{' '.join(cmd[:2])} failed: {e.stderr.decode('utf-8', 'replace')[:300]}"
         ) from e
+
+
+def poppler_version() -> str | None:
+    """The version pdfinfo reports, or None when poppler is not installed."""
+    try:
+        # A fixed program and flag, never a shell.
+        done = subprocess.run(["pdfinfo", "-v"], capture_output=True, check=False)  # noqa: S607
+    except FileNotFoundError:
+        return None
+    found = re.search(rb"pdfinfo version (\S+)", done.stderr + done.stdout)
+    return found[1].decode("ascii", "replace") if found else None
 
 
 def open_pdf(path: pathlib.Path, passwords: list[str]) -> tuple[pikepdf.Pdf, str]:
@@ -268,6 +289,16 @@ def normalised_hash(path: pathlib.Path, password: str, drop_tool: bool) -> str:
     ).hexdigest()
 
 
+def output_of(path: pathlib.Path, passwords: list[str]) -> str:
+    """The output key of one PDF: normalised, or its raw bytes when it cannot be opened."""
+    try:
+        pdf, password = open_pdf(path, passwords)
+    except (pikepdf.PdfError, pikepdf.PasswordError):
+        return output.raw(path.read_bytes())
+    pdf.close()
+    return output.digest(output.PDF, normalised_hash(path, password, drop_tool=False))
+
+
 def plain(obj: object, depth: int = 0) -> object:
     """A pikepdf object as plain data that compares by value. Streams compare by decoded bytes."""
     if depth > 8:
@@ -444,6 +475,11 @@ def attachments(pdf: pikepdf.Pdf) -> dict[str, str]:
     return out
 
 
+def version(pdf: pikepdf.Pdf) -> str:
+    """The PDF version the header declares. It is part of the hash, so it needs a name."""
+    return str(pdf.pdf_version)
+
+
 def document_facts(pdf: pikepdf.Pdf) -> dict[str, Any]:
     """Everything the structure layer compares, as plain data."""
     pages = page_numbers(pdf)
@@ -466,6 +502,7 @@ def document_facts(pdf: pikepdf.Pdf) -> dict[str, Any]:
         "xmp_tool": {k: v for k, v in xmp_items(pdf, XMP_VOLATILE).items() if is_tool_path(k)},
         "attachments": attachments(pdf),
         "encryption": encryption_label(pdf),
+        "version": version(pdf),
     }
 
 
@@ -527,24 +564,38 @@ def capped(items: list[str]) -> str:
     return "; ".join(items[:MAX_MESSAGES]) + (f"; and {more} more" if more > 0 else "")
 
 
-def compare_lists(res: DocResult, cls: str, label: str, a: list[str], b: list[str]) -> None:
+def compare_lists(
+    res: DocResult, cls: str, layer: str, label: str, a: list[str], b: list[str]
+) -> None:
     if a == b:
         return
     ca, cb = collections.Counter(a), collections.Counter(b)
     removed, added = list((ca - cb).elements()), list((cb - ca).elements())
     parts = [f"removed {x}" for x in removed] + [f"added {x}" for x in added]
-    res.add(cls, f"{label}: " + capped(parts or ["order changed"]))
+    res.add(
+        cls,
+        layer,
+        f"{label}: " + capped(parts or ["order changed"]),
+        data={"removed": len(removed), "added": len(added)},
+    )
 
 
 def compare_dicts(
-    res: DocResult, cls: str, label: str, a: Mapping[str, object], b: Mapping[str, object]
+    res: DocResult,
+    cls: str,
+    layer: str,
+    label: str,
+    a: Mapping[str, object],
+    b: Mapping[str, object],
 ) -> None:
     keys = sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
     if keys:
         res.add(
             cls,
+            layer,
             f"{label}: "
             + capped([f"{k} {a.get(k, '(none)')} -> {b.get(k, '(none)')}" for k in keys]),
+            data={"keys": keys},
         )
 
 
@@ -560,10 +611,15 @@ def compare_words(res: DocResult, base: list[list[Word]], head: list[list[Word]]
     changes: list[str] = []
     moved: list[tuple[float, str]] = []
     repaged: list[str] = []
+    # Pages of the head, or of the base for text the head no longer has.
+    changed_pages: set[int] = set()
+    moved_pages: set[int] = set()
+    repaged_pages: set[int] = set()
     for tag, i1, i2, j1, j2 in ops:
         if tag != "equal":
             old, new = " ".join(btext[i1:i2]), " ".join(htext[j1:j2])
             page = hflat[j1][0] if j1 < len(hflat) else bflat[i1][0]
+            changed_pages.add(page)
             changes.append(
                 f'page {page}: "{old}" -> "{new}"'
                 if old and new
@@ -576,22 +632,41 @@ def compare_words(res: DocResult, base: list[list[Word]], head: list[list[Word]]
             (bp, b), (hp, h) = bflat[i1 + k], hflat[j1 + k]
             if bp != hp:
                 repaged.append(f'"{b[0]}" from page {bp} to page {hp}')
+                repaged_pages.add(hp)
                 continue
             delta = max(abs(x - y) for x, y in zip(b[1:], h[1:], strict=True))
             if delta > LAYOUT_TOLERANCE_PT:
                 moved.append((delta, f'"{b[0]}" on page {bp} by {delta:.2f} pt'))
+                moved_pages.add(hp)
     if changes:
-        res.add("content", f"text changed ({len(changes)} places): " + capped(changes))
+        res.add(
+            "content",
+            "words",
+            f"text changed ({len(changes)} places): " + capped(changes),
+            pages=sorted(changed_pages),
+            data={"places": len(changes)},
+        )
     if repaged:
         res.add(
-            "layout", f"page breaks moved, {len(repaged)} words on another page: " + capped(repaged)
+            "layout",
+            "words",
+            f"page breaks moved, {len(repaged)} words on another page: " + capped(repaged),
+            pages=sorted(repaged_pages),
+            data={"repaged_words": len(repaged)},
         )
     if moved:
         moved.sort(reverse=True)
         res.add(
             "layout",
+            "words",
             f"{len(moved)} words moved by more than {LAYOUT_TOLERANCE_PT} pt: "
             + capped([m for _, m in moved]),
+            pages=sorted(moved_pages),
+            data={
+                "moved_words": len(moved),
+                "max_shift_pt": round(moved[0][0], 2),
+                "tolerance_pt": LAYOUT_TOLERANCE_PT,
+            },
         )
 
 
@@ -613,6 +688,8 @@ def compare_raster(
     res: DocResult, base: pathlib.Path, head: pathlib.Path, tmp: pathlib.Path
 ) -> None:
     changed: list[str] = []
+    pages: list[int] = []
+    changed_px = max_delta = 0
     # A page on one side only is a page count finding already.
     pairs = zip(rasterise(base, tmp, "base"), rasterise(head, tmp, "head"), strict=False)
     for n, (a, b) in enumerate(pairs, start=1):
@@ -620,12 +697,21 @@ def compare_raster(
         if diff.identical:
             continue
         changed.append(f"page {n}: {diff.summary}")
+        pages.append(n)
+        changed_px += diff.changed
+        max_delta = max(max_delta, diff.max_delta)
         if len(res.visuals) < MAX_VISUAL_PAGES:
             res.visuals.append(
                 Visual(f"page {n}", a.read_bytes(), b.read_bytes(), diff.overlay_png)
             )
     if changed:
-        res.add("raster", f"{len(changed)} pages differ at {DPI} dpi: " + capped(changed))
+        res.add(
+            "raster",
+            "raster",
+            f"{len(changed)} pages differ at {DPI} dpi: " + capped(changed),
+            pages=pages,
+            data={"dpi": DPI, "changed_px": changed_px, "max_delta": max_delta},
+        )
 
 
 def readable_copy(
@@ -649,20 +735,29 @@ def compare(
     """critical_attachments: attachment names, matched without case, whose loss is a checks
     finding, the block class, instead of a structure one."""
     opened = {}
-    for label, path in (("base", base), ("head", head)):
+    for side, path in (("base", base), ("head", head)):
         try:
-            opened[label] = open_pdf(path, passwords)
+            opened[side] = open_pdf(path, passwords)
         except (pikepdf.PdfError, pikepdf.PasswordError) as e:
-            res.add("error", f"the {label} output is not a readable PDF: {e}")
+            res.add(
+                "error",
+                "read",
+                f"the {side} output is not a readable PDF: {e}",
+                data={"side": side},
+            )
+    if "head" not in opened:
+        res.output = output.raw(head.read_bytes())
+    else:
+        res.output = output.digest(
+            output.PDF, normalised_hash(head, opened["head"][1], drop_tool=False)
+        )
     if len(opened) < 2:
-        res.head_hash = "error:unreadable" if "head" not in opened else "error:base-unreadable"
         for pdf, _ in opened.values():
             pdf.close()
         return
     (bpdf, bpw), (hpdf, hpw) = opened["base"], opened["head"]
     try:
-        res.head_hash = normalised_hash(head, hpw, drop_tool=False)
-        if normalised_hash(base, bpw, drop_tool=False) == res.head_hash:
+        if output.digest(output.PDF, normalised_hash(base, bpw, drop_tool=False)) == res.output:
             return
         res.base_pages, res.head_pages = len(bpdf.pages), len(hpdf.pages)
         bfacts, hfacts = document_facts(bpdf), document_facts(hpdf)
@@ -670,12 +765,13 @@ def compare(
             compare_dicts(
                 res,
                 "metadata",
+                "metadata",
                 "producer",
                 bfacts["tool_info"] | bfacts["xmp_tool"],
                 hfacts["tool_info"] | hfacts["xmp_tool"],
             )
             if not res.findings:
-                res.add("metadata", "Producer or Creator differ")
+                res.add("metadata", "metadata", "Producer or Creator differ")
             return
         with tempfile.TemporaryDirectory() as t:
             tmp = pathlib.Path(t)
@@ -686,7 +782,7 @@ def compare(
             try:
                 compare_layers(res, bfacts, hfacts, bread, hread, tmp, critical_attachments)
             except ToolFailed as e:
-                res.add("error", f"poppler cannot read one side: {e}")
+                res.add("error", "read", f"poppler cannot read one side: {e}")
     finally:
         bpdf.close()
         hpdf.close()
@@ -702,26 +798,43 @@ def compare_layers(
     critical_attachments: Collection[str] = (),
 ) -> None:
     if res.base_pages != res.head_pages:
-        res.add("layout", f"page count {res.base_pages} -> {res.head_pages}")
+        res.add(
+            "layout",
+            "pages",
+            f"page count {res.base_pages} -> {res.head_pages}",
+            data={"base": res.base_pages, "head": res.head_pages},
+        )
     bgeo, hgeo = page_geometry(base), page_geometry(head)
     # A page on one side only is a page count finding already.
     pairs = enumerate(zip(bgeo, hgeo, strict=False), start=1)
-    geo = [f"page {n} {a} -> {b}" for n, (a, b) in pairs if a != b]
+    geo = {n: f"page {n} {a} -> {b}" for n, (a, b) in pairs if a != b}
     if geo:
-        res.add("layout", "page size or rotation changed: " + capped(geo))
+        res.add(
+            "layout",
+            "pages",
+            "page size or rotation changed: " + capped(list(geo.values())),
+            pages=list(geo),
+        )
     compare_words(res, words(base), words(head))
     bf, hf = fonts(base), fonts(head)
     if bf != hf:
         res.add(
+            "fonts",
             "fonts",
             "fonts: "
             + capped(
                 [f"removed {', '.join(f)}" for f in sorted(bf - hf)]
                 + [f"added {', '.join(f)}" for f in sorted(hf - bf)]
             ),
+            data={"removed": len(bf - hf), "added": len(hf - bf)},
         )
-    for key in ("links", "annotations", "outline", "tag_attributes"):
-        compare_lists(res, "structure", key.replace("_", " "), bfacts[key], hfacts[key])
+    for key, layer in (
+        ("links", "links"),
+        ("annotations", "annotations"),
+        ("outline", "outline"),
+        ("tag_attributes", "tags"),
+    ):
+        compare_lists(res, "structure", layer, key.replace("_", " "), bfacts[key], hfacts[key])
     bs, hs = struct_tree(base), struct_tree(head)
     if bs != hs:
         diff = [
@@ -729,21 +842,54 @@ def compare_layers(
             for l in difflib.unified_diff(bs.splitlines(), hs.splitlines(), lineterm="", n=0)
             if l[:1] in "+-" and l[:3] not in ("+++", "---")
         ]
-        res.add("structure", "tag tree changed: " + capped([d.strip() for d in diff]))
+        res.add(
+            "structure",
+            "tags",
+            "tag tree changed: " + capped([d.strip() for d in diff]),
+            data={
+                "removed": sum(d.startswith("-") for d in diff),
+                "added": sum(d.startswith("+") for d in diff),
+            },
+        )
     for key in ("catalog", "rolemap", "info", "xmp"):
-        compare_dicts(res, "structure", key, bfacts[key], hfacts[key])
+        compare_dicts(res, "structure", key, key, bfacts[key], hfacts[key])
+    if bfacts["version"] != hfacts["version"]:
+        res.add(
+            "structure",
+            "version",
+            f"PDF version {bfacts['version']} -> {hfacts['version']}",
+            data={"base": bfacts["version"], "head": hfacts["version"]},
+        )
     if bfacts["encryption"] != hfacts["encryption"]:
-        res.add("structure", f"encryption {bfacts['encryption']} -> {hfacts['encryption']}")
+        res.add(
+            "structure",
+            "encryption",
+            f"encryption {bfacts['encryption']} -> {hfacts['encryption']}",
+            data={"base": bfacts["encryption"], "head": hfacts["encryption"]},
+        )
     ba, ha = bfacts["attachments"], hfacts["attachments"]
     critical = {n.lower() for n in critical_attachments}
     for name in sorted(ba.keys() - ha.keys()):
         if name.lower() in critical:
-            res.add("checks", f"critical attachment {name} missing")
+            res.add(
+                "checks",
+                "attachments",
+                f"critical attachment {name} missing",
+                data={"name": name},
+            )
         else:
-            res.add("structure", f"attachment {name} missing")
-    compare_dicts(res, "structure", "attachments", {k: v for k, v in ba.items() if k in ha}, ha)
+            res.add("structure", "attachments", f"attachment {name} missing", data={"name": name})
     compare_dicts(
         res,
+        "structure",
+        "attachments",
+        "attachments",
+        {k: v for k, v in ba.items() if k in ha},
+        ha,
+    )
+    compare_dicts(
+        res,
+        "metadata",
         "metadata",
         "producer",
         bfacts["tool_info"] | bfacts["xmp_tool"],
@@ -755,6 +901,7 @@ def compare_layers(
     else:
         res.add(
             "unexplained",
+            "hash",
             "the bytes differ, but text, positions, fonts, structure and pixels "
             f"at {DPI} dpi are equal",
         )
