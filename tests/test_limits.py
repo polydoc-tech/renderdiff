@@ -445,7 +445,9 @@ def test_the_reader_imports_nothing_from_the_directory_renderdiff_runs_in(tmp_pa
 def test_the_reader_loads_no_numpy():
     # The server forks a child for each read, and numpy starts threads that a fork leaves out.
     code = "import sys, renderdiff.pdfread; print(sorted(m for m in sys.modules if 'numpy' in m))"
-    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    done = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, check=True, encoding="ascii"
+    )
     assert done.stdout.strip() == "[]"
 
 
