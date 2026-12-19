@@ -40,7 +40,7 @@ def printable(text: str) -> str:
     """text on one line, in the order it is stored: each UNSAFE character becomes a space when
     it is whitespace, and U+FFFD otherwise. The [ of ##[ becomes U+FFFD too: GitHub's runner
     reads ##[ anywhere in a log line as a workflow command, in its legacy form (TryParse in
-    https://github.com/actions/runner/blob/main/src/Runner.Common/ActionCommand.cs)."""
+    src/Runner.Common/ActionCommand.cs of the actions/runner repository)."""
     text = UNSAFE.sub(lambda m: " " if m[0].isspace() else REPLACEMENT, text)
     return text.replace("##[", "##" + REPLACEMENT)
 
