@@ -1,0 +1,96 @@
+import numpy as np
+import pytest
+from helpers import FIXTURES, compare, messages
+from PIL import Image
+
+from renderdiff import image
+
+
+def save(tmp_path, name, arr, **kw):
+    out = tmp_path / name
+    Image.fromarray(arr).save(out, **kw)
+    return out
+
+
+def pixels(name, mode="RGBA"):
+    with Image.open(FIXTURES / name) as img:
+        return np.array(img.convert(mode))
+
+
+def test_the_same_file_is_identical():
+    res = compare(FIXTURES / "card.png", FIXTURES / "card.png")
+    assert res.classes == ["identical"] and len(res.head_hash or "") == 64
+
+
+def test_a_png_reencode_is_unexplained(tmp_path):
+    head = save(tmp_path, "card.png", pixels("card.png"), compress_level=1)
+    assert head.read_bytes() != (FIXTURES / "card.png").read_bytes()
+    res = compare(FIXTURES / "card.png", head)
+    assert res.classes == ["unexplained"]
+    assert res.head_hash == compare(FIXTURES / "card.png", FIXTURES / "card.png").head_hash
+
+
+def test_one_changed_png_pixel_is_raster(tmp_path):
+    arr = pixels("card.png")
+    arr[10, 10] = [0, 0, 0, 255] if arr[10, 10, 0] > 128 else [255, 255, 255, 255]
+    res = compare(FIXTURES / "card.png", save(tmp_path, "card.png", arr))
+    assert res.classes == ["raster"]
+    assert messages(res, "raster").startswith("1 px differ")
+    assert (res.visuals[0].overlay_png or b"").startswith(b"\x89PNG")
+
+
+def test_changed_dimensions_are_layout():
+    res = compare(FIXTURES / "card.png", FIXTURES / "card-tall.png")
+    assert res.classes == ["layout"]
+    assert "image size 400x200 -> 400x220" in messages(res, "layout")
+
+
+def test_another_jpeg_encoding_of_the_same_picture_is_unexplained(tmp_path):
+    # Stands in for a renderer with a changed JPEG encoder: card.png is the same page as
+    # card.jpg, rendered losslessly, and Pillow encodes it at Chrome's quality and 4:2:0
+    # subsampling. optimize changes only the entropy coding, so the bytes differ even where
+    # the two encoders agree on every pixel.
+    head = save(
+        tmp_path, "card.jpg", pixels("card.png", "RGB"), quality=80, subsampling=2, optimize=True
+    )
+    assert head.read_bytes() != (FIXTURES / "card.jpg").read_bytes()
+    assert compare(FIXTURES / "card.jpg", head).classes == ["unexplained"]
+
+
+def test_changed_text_in_a_jpeg_is_raster():
+    res = compare(FIXTURES / "card.jpg", FIXTURES / "card-text.jpg")
+    assert res.classes == ["raster"]
+
+
+@pytest.mark.parametrize(
+    "fmt, kw, expected",
+    [
+        ("png", {}, "raster"),
+        ("webp", {"lossless": True}, "unexplained"),
+    ],
+)
+def test_the_lossy_tolerance_applies_to_lossy_formats_only(tmp_path, fmt, kw, expected):
+    arr = pixels("card.png")
+    nudged = arr.copy()
+    nudged[..., :3] = np.clip(
+        nudged[..., :3].astype(np.int16) + image.LOSSY_CHANNEL_TOLERANCE // 2, 0, 255
+    )
+    base = save(tmp_path, f"base.{fmt}", arr, **kw)
+    head = save(tmp_path, f"head.{fmt}", nudged, **kw)
+    assert compare(base, head).classes == [expected]
+
+
+def test_a_changed_format_is_structure(tmp_path):
+    head = save(tmp_path, "card.webp", pixels("card.png"), lossless=True)
+    res = compare(FIXTURES / "card.png", head)
+    assert res.classes == ["structure"]
+    assert "image format PNG -> WEBP" in messages(res, "structure")
+
+
+def test_unreadable_images_are_errors(tmp_path):
+    broken = tmp_path / "broken.png"
+    broken.write_bytes(b"not an image")
+    head_broken = compare(FIXTURES / "card.png", broken)
+    assert head_broken.cls == "error" and head_broken.head_hash == "error:unreadable"
+    base_broken = compare(broken, FIXTURES / "card.png")
+    assert base_broken.cls == "error" and base_broken.head_hash == "error:base-unreadable"

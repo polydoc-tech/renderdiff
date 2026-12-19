@@ -1,0 +1,14 @@
+{
+  "doc.pdf": {"src": "doc.html", "pdf": "doc"},
+  "doc-again.pdf": {"src": "doc.html", "pdf": "doc", "launch": "second"},
+  "doc-text.pdf": {"src": "doc.html", "pdf": "doc", "replace": ["Status: due", "Status: paid"]},
+  "doc-moved.pdf": {"src": "doc.html", "pdf": "doc", "css": "#totals { margin-top: 17.5pt; }"},
+  "doc-rect.pdf": {"src": "doc.html", "pdf": "doc", "css": "body::after { content: ''; position: absolute; left: 500px; top: 4px; width: 2px; height: 2px; background: #000; }"},
+  "doc-font.pdf": {"src": "doc.html", "pdf": "doc", "css": "#status { font-family: 'Liberation Mono', monospace; }"},
+  "pages.pdf": {"src": "pages.html", "pdf": "pages"},
+  "pages-shift.pdf": {"src": "pages.html", "pdf": "pages", "css": "#first { margin-top: 60pt; }"},
+  "card.png": {"src": "card.html", "screenshot": {"type": "png", "viewport": {"width": 400, "height": 200}}},
+  "card-tall.png": {"src": "card.html", "screenshot": {"type": "png", "viewport": {"width": 400, "height": 220}}},
+  "card.jpg": {"src": "card.html", "screenshot": {"type": "jpeg", "quality": 80, "viewport": {"width": 400, "height": 200}}},
+  "card-text.jpg": {"src": "card.html", "screenshot": {"type": "jpeg", "quality": 80, "viewport": {"width": 400, "height": 200}}, "replace": ["Status: due", "Status: paid"]}
+}

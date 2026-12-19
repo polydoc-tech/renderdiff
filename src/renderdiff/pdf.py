@@ -1,0 +1,760 @@
+"""Compare two PDFs layer by layer: bytes, pages, words, fonts, structure, pixels."""
+
+import collections
+import difflib
+import hashlib
+import io
+import json
+import pathlib
+import re
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
+from collections.abc import Collection, Mapping, Sequence
+from typing import Any
+
+import pikepdf
+
+from . import pixels
+from .model import DocResult, HarnessError, Visual
+
+# Part of every hash, so a change to what normalisation removes invalidates old
+# accepted.json entries loudly instead of matching them by accident.
+NORMALISER = b"renderdiff-pdf-2\n"
+VOLATILE_INFO = ("/CreationDate", "/ModDate")
+TOOL_INFO = ("/Producer", "/Creator")
+XAP, XAPMM, PDFNS = (
+    "http://ns.adobe.com/xap/1.0/",
+    "http://ns.adobe.com/xap/1.0/mm/",
+    "http://ns.adobe.com/pdf/1.3/",
+)
+RDF, DC = "http://www.w3.org/1999/02/22-rdf-syntax-ns#", "http://purl.org/dc/elements/1.1/"
+# Some producers stamp dc:date with the time of the request.
+XMP_VOLATILE = frozenset(
+    {
+        f"{{{XAP}}}CreateDate",
+        f"{{{XAP}}}ModifyDate",
+        f"{{{XAP}}}MetadataDate",
+        f"{{{XAPMM}}}DocumentID",
+        f"{{{XAPMM}}}InstanceID",
+        f"{{{XAPMM}}}History",
+        f"{{{RDF}}}about",
+        f"{{{DC}}}date",
+    }
+)
+# An attached file's /Params carry the time it was attached.
+VOLATILE_PARAMS = ("/CreationDate", "/ModDate")
+XMP_TOOL = frozenset({f"{{{PDFNS}}}Producer", f"{{{XAP}}}CreatorTool", "{adobe:ns:meta/}xmptk"})
+# Elements that only group properties. XMP paths start below them.
+XMP_WRAPPERS = frozenset({"{adobe:ns:meta/}xmpmeta", f"{{{RDF}}}RDF", f"{{{RDF}}}Description"})
+# Namespace URIs contain slashes, so path steps are joined with this.
+XMP_STEP = " > "
+CATALOG_KEYS = ("/Lang", "/MarkInfo", "/ViewerPreferences", "/OutputIntents", "/PageLabels")
+# Element entries that pdfinfo -struct does not print.
+STRUCT_ATTRIBUTES = ("/Alt", "/ActualText", "/Lang", "/E", "/T")
+DPI = 100
+# A word box that moved by more than this counts as layout. Provisional: set from
+# Chrome-to-Chrome comparisons only.
+LAYOUT_TOLERANCE_PT = 0.5
+MAX_MESSAGES = 5
+MAX_VISUAL_PAGES = 5
+MAX_TEXT_DIFF_LINES = 200
+XHTML = "{http://www.w3.org/1999/xhtml}"
+
+# A word and its box: text, xMin, yMin, xMax, yMax.
+Word = tuple[str, float, float, float, float]
+# Page object (number, generation) to page number.
+PageNumbers = dict[tuple[int, int], int]
+
+
+class ToolFailed(HarnessError):
+    """A poppler tool rejected one file. That is the file's error, not the run's."""
+
+
+def run(*cmd: str) -> str:
+    try:
+        # A poppler program and file paths, never a shell.
+        return subprocess.run(cmd, capture_output=True, check=True).stdout.decode(  # noqa: S603
+            "utf-8", "replace"
+        )
+    except FileNotFoundError as e:
+        raise HarnessError(f"{cmd[0]} is not installed") from e
+    except subprocess.CalledProcessError as e:
+        raise ToolFailed(
+            f"{' '.join(cmd[:2])} failed: {e.stderr.decode('utf-8', 'replace')[:300]}"
+        ) from e
+
+
+def open_pdf(path: pathlib.Path, passwords: list[str]) -> tuple[pikepdf.Pdf, str]:
+    for pw in ["", *passwords]:
+        try:
+            return pikepdf.open(path, password=pw), pw
+        except pikepdf.PasswordError:
+            continue
+    raise pikepdf.PasswordError("encrypted, and no given password opens it")
+
+
+def short(name: str) -> str:
+    return name.replace(f"{{{RDF}}}", "rdf:")
+
+
+def xmp_items(pdf: pikepdf.Pdf, drop: frozenset[str]) -> dict[str, list[str]]:
+    """XMP as {path: values in document order}, for every leaf text and every attribute.
+
+    Walks the XML itself, so nested values such as PDF/A extension schemas count, and
+    the xpacket padding drops out. An element or attribute named in drop is left out
+    with everything below it.
+    """
+    if "/Metadata" not in pdf.Root:
+        return {}
+    raw = pdf.Root.Metadata.read_bytes()
+    try:
+        # expat 2.4.1 and later refuses entity amplification, and ElementTree fetches no
+        # external entity or DTD.
+        root = ET.fromstring(raw)  # noqa: S314
+    except ET.ParseError:
+        return {"(XMP that is not XML)": [hashlib.sha256(raw).hexdigest()]}
+    out: collections.defaultdict[str, list[str]] = collections.defaultdict(list)
+
+    def walk(el: ET.Element, path: list[str]) -> None:
+        if el.tag in drop:
+            return
+        here = path if el.tag in XMP_WRAPPERS else [*path, short(el.tag)]
+        for key, value in el.attrib.items():
+            if key not in drop:
+                out[XMP_STEP.join([*here, "@" + short(key)])].append(value)
+        children = list(el)
+        for child in children:
+            walk(child, here)
+        text = (el.text or "").strip()
+        if not children and text:
+            out[XMP_STEP.join(here)].append(text)
+
+    walk(root, [])
+    return dict(out)
+
+
+def is_tool_path(path: str) -> bool:
+    return path.split(XMP_STEP)[0].lstrip("@") in XMP_TOOL
+
+
+def encryption_label(pdf: pikepdf.Pdf) -> str:
+    enc = pdf.encryption if pdf.is_encrypted else None
+    return f"R{enc.R}, {enc.bits} bits, permissions {enc.P}" if enc else "none"
+
+
+def struct_elements(pdf: pikepdf.Pdf) -> list[pikepdf.Dictionary]:
+    """Tag tree elements in tree order, each once."""
+    root = pdf.Root.get("/StructTreeRoot")
+    if not isinstance(root, pikepdf.Dictionary):
+        return []
+    out: list[pikepdf.Dictionary] = []
+    seen: set[tuple[int, int]] = set()
+    stack = [root.get("/K")]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, pikepdf.Array):
+            stack.extend(reversed(list(node)))
+        elif isinstance(node, pikepdf.Dictionary) and "/S" in node:
+            if node.is_indirect:
+                if node.objgen in seen:
+                    continue
+                seen.add(node.objgen)
+            out.append(node)
+            stack.append(node.get("/K"))
+    return out
+
+
+def renumber_element_ids(pdf: pikepdf.Pdf) -> None:
+    """Rename element IDs in tree order, in /ID, the /IDTree and /Headers, as struct_tree does.
+
+    Chrome derives the IDs from DOM node ids, which differ between two renders of the same
+    page, in value and in order. The /IDTree is sorted by ID, so a new order also moves
+    the elements it lists, and with them qpdf's object numbering."""
+    elements = struct_elements(pdf)
+    ids: dict[bytes, bytes] = {}
+    for el in elements:
+        if isinstance(el.get("/ID"), pikepdf.String):
+            ids.setdefault(bytes(el.ID), f"#{len(ids) + 1:08d}".encode())
+    if not ids:
+        return
+
+    def renamed(value: pikepdf.Object) -> pikepdf.String:
+        return pikepdf.String(ids.get(bytes(value), bytes(value)))
+
+    for el in elements:
+        if isinstance(el.get("/ID"), pikepdf.String):
+            el.ID = renamed(el.ID)
+        attrs = el.get("/A")
+        for attr in attrs if isinstance(attrs, pikepdf.Array) else [attrs]:
+            if not isinstance(attr, pikepdf.Dictionary):
+                continue
+            headers = attr.get("/Headers")
+            if isinstance(headers, pikepdf.Array):
+                attr.Headers = pikepdf.Array(
+                    [renamed(h) if isinstance(h, pikepdf.String) else h for h in headers]
+                )
+    root = pdf.Root.StructTreeRoot
+    if "/IDTree" in root:
+        entries = sorted(
+            ((bytes(renamed(k)), v) for k, v in name_tree_entries(root.IDTree)), key=lambda e: e[0]
+        )
+        root.IDTree = pikepdf.Dictionary(
+            Names=pikepdf.Array([x for k, v in entries for x in (pikepdf.String(k), v)])
+        )
+
+
+def name_tree_entries(node: pikepdf.Object) -> list[tuple[pikepdf.Object, pikepdf.Object]]:
+    """A name tree's keys as stored. pikepdf.NameTree decodes keys to str, which loses bytes
+    that are not PDFDocEncoding text, so they would no longer match an element's /ID."""
+    out: list[tuple[pikepdf.Object, pikepdf.Object]] = []
+    seen: set[tuple[int, int]] = set()
+    stack = [node]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, pikepdf.Dictionary) or (node.is_indirect and node.objgen in seen):
+            continue
+        if node.is_indirect:
+            seen.add(node.objgen)
+        names = node.get("/Names")
+        if isinstance(names, pikepdf.Array):
+            out += [
+                (names[i], names[i + 1])
+                for i in range(0, len(names) - 1, 2)
+                if isinstance(names[i], pikepdf.String)
+            ]
+        kids = node.get("/Kids")
+        if isinstance(kids, pikepdf.Array):
+            stack.extend(reversed(list(kids)))
+    return out
+
+
+def normalised_hash(path: pathlib.Path, password: str, drop_tool: bool) -> str:
+    """Hash with dates, IDs and serialisation removed; drop_tool also removes Producer and Creator."""
+    with pikepdf.open(path, password=password) as pdf:
+        # The save below writes the file decrypted, so the encryption settings enter
+        # the hash here.
+        settings = f"encryption {encryption_label(pdf)}\n".encode()
+        if "/Info" in pdf.trailer:
+            for key in VOLATILE_INFO + (TOOL_INFO if drop_tool else ()):
+                if key in pdf.docinfo:
+                    del pdf.docinfo[key]
+        if "/Metadata" in pdf.Root:
+            items = xmp_items(pdf, XMP_VOLATILE | (XMP_TOOL if drop_tool else frozenset()))
+            pdf.Root.Metadata.write(json.dumps(items, sort_keys=True).encode())
+        if "/ID" in pdf.trailer:
+            del pdf.trailer["/ID"]
+        for spec in pdf.attachments.values():
+            for stream in spec.obj.get("/EF", pikepdf.Dictionary()).values():
+                params = stream.get("/Params")
+                for key in VOLATILE_PARAMS:
+                    if isinstance(params, pikepdf.Dictionary) and key in params:
+                        del params[key]
+        renumber_element_ids(pdf)
+        buf = io.BytesIO()
+        # qpdf renumbers objects in traversal order, so object numbering and object
+        # streams drop out. fix_metadata_version would parse the JSON written above as
+        # XMP, fail, and replace it with empty XMP.
+        pdf.save(
+            buf,
+            static_id=True,
+            object_stream_mode=pikepdf.ObjectStreamMode.disable,
+            compress_streams=False,
+            stream_decode_level=pikepdf.StreamDecodeLevel.generalized,
+            fix_metadata_version=False,
+        )
+    return hashlib.sha256(
+        NORMALISER + (b"tool\n" if drop_tool else b"") + settings + buf.getvalue()
+    ).hexdigest()
+
+
+def plain(obj: object, depth: int = 0) -> object:
+    """A pikepdf object as plain data that compares by value. Streams compare by decoded bytes."""
+    if depth > 8:
+        return "..."
+    if isinstance(obj, pikepdf.Stream):
+        try:
+            data = obj.read_bytes()
+        except pikepdf.PdfError:
+            data = obj.read_raw_bytes()
+        d = {
+            str(k): plain(v, depth + 1)
+            for k, v in obj.stream_dict.items()
+            if k not in ("/Length", "/Filter", "/DecodeParms")
+        }
+        return {"stream_sha256": hashlib.sha256(data).hexdigest(), **d}
+    if isinstance(obj, pikepdf.Dictionary):
+        return {str(k): plain(v, depth + 1) for k, v in obj.items() if k != "/Parent"}
+    if isinstance(obj, pikepdf.Array):
+        return [plain(v, depth + 1) for v in obj]
+    if isinstance(obj, (bool, int, type(None))):
+        return obj
+    return str(obj)
+
+
+def page_numbers(pdf: pikepdf.Pdf) -> PageNumbers:
+    return {page.obj.objgen: i + 1 for i, page in enumerate(pdf.pages)}
+
+
+def describe_dest(pdf: pikepdf.Pdf, dest: pikepdf.Object, pages: PageNumbers) -> str:
+    if isinstance(dest, (pikepdf.Name, pikepdf.String)):
+        key = str(dest)[1:] if isinstance(dest, pikepdf.Name) else str(dest)
+        target = None
+        if "/Dests" in pdf.Root:
+            target = pdf.Root.Dests.get("/" + key)
+        if target is None and "/Names" in pdf.Root and "/Dests" in pdf.Root.Names:
+            if isinstance(dest, pikepdf.String):
+                target = next(
+                    (
+                        v
+                        for k, v in name_tree_entries(pdf.Root.Names.Dests)
+                        if bytes(k) == bytes(dest)
+                    ),
+                    None,
+                )
+            else:
+                target = pikepdf.NameTree(pdf.Root.Names.Dests).get(key)
+        if target is None:
+            return f"unresolved destination {key}"
+        dest = target
+    if isinstance(dest, pikepdf.Dictionary) and "/D" in dest:
+        dest = dest.D
+    if isinstance(dest, pikepdf.Array) and len(dest) and isinstance(dest[0], pikepdf.Dictionary):
+        return f"page {pages.get(dest[0].objgen, '?')}"
+    return "unresolved destination"
+
+
+def describe_action(pdf: pikepdf.Pdf, node: pikepdf.Object, pages: PageNumbers) -> str:
+    """The target of a link or outline item: its /Dest or its /A action."""
+    if "/Dest" in node:
+        return describe_dest(pdf, node.Dest, pages)
+    return describe_action_dict(pdf, node.get("/A"), pages)
+
+
+def describe_action_dict(
+    pdf: pikepdf.Pdf, action: pikepdf.Object | None, pages: PageNumbers
+) -> str:
+    if not isinstance(action, pikepdf.Dictionary):
+        return "no target"
+    kind = str(action.get("/S", ""))
+    if kind == "/URI":
+        return f"uri {action.get('/URI', '')}"
+    if kind == "/GoTo" and "/D" in action:
+        return describe_dest(pdf, action.D, pages)
+    if kind == "/JavaScript":
+        js = action.get("/JS")
+        data = (
+            js.read_bytes()
+            if isinstance(js, pikepdf.Stream)
+            else bytes(js)
+            if js is not None
+            else b""
+        )
+        return f"javascript sha256 {hashlib.sha256(data).hexdigest()[:16]}"
+    return f"action {kind}"
+
+
+def links(pdf: pikepdf.Pdf, pages: PageNumbers) -> list[str]:
+    out: list[str] = []
+    for i, page in enumerate(pdf.pages):
+        for annot in page.obj.get("/Annots", None) or []:
+            if annot.get("/Subtype") == "/Link":
+                out.append(f"page {i + 1} link to {describe_action(pdf, annot, pages)}")
+    return out
+
+
+def annotations(pdf: pikepdf.Pdf) -> list[str]:
+    """Every annotation that is not a link: its type, flags and text."""
+    out: list[str] = []
+    for i, page in enumerate(pdf.pages):
+        for annot in page.obj.get("/Annots", None) or []:
+            kind = annot.get("/Subtype")
+            if kind != "/Link":
+                out.append(
+                    f"page {i + 1} {kind} flags {annot.get('/F', 0)} contents {annot.get('/Contents', '')!s}"
+                )
+    return out
+
+
+def catalog_actions(pdf: pikepdf.Pdf, pages: PageNumbers) -> dict[str, object]:
+    """What the document does when opened: open action, additional actions, form fields, name trees."""
+    root = pdf.Root
+    out: dict[str, object] = {}
+    if "/OpenAction" in root:
+        action = root.OpenAction
+        out["/OpenAction"] = (
+            describe_dest(pdf, action, pages)
+            if isinstance(action, pikepdf.Array)
+            else describe_action_dict(pdf, action, pages)
+        )
+    if isinstance(root.get("/AA"), pikepdf.Dictionary):
+        out["/AA"] = {str(k): describe_action_dict(pdf, v, pages) for k, v in root.AA.items()}
+    if isinstance(root.get("/AcroForm"), pikepdf.Dictionary):
+        out["/AcroForm"] = sorted(
+            f"{f.get('/T', '')!s} {f.get('/FT', '')!s}"
+            for f in root.AcroForm.get("/Fields", None) or []
+        )
+    if isinstance(root.get("/Names"), pikepdf.Dictionary):
+        out["/Names"] = sorted(str(k) for k in root.Names)
+        if "/JavaScript" in root.Names:
+            out["/Names /JavaScript"] = {
+                k: describe_action_dict(pdf, v, pages)
+                for k, v in pikepdf.NameTree(root.Names.JavaScript).items()
+            }
+    return out
+
+
+def struct_attributes(pdf: pikepdf.Pdf) -> list[str]:
+    """STRUCT_ATTRIBUTES of each tag tree element, numbered in tree order."""
+    return [
+        f"element {n} {node.S}: {key} {node[key]!s}"
+        for n, node in enumerate(struct_elements(pdf), start=1)
+        for key in STRUCT_ATTRIBUTES
+        if key in node
+    ]
+
+
+def outline(pdf: pikepdf.Pdf, pages: PageNumbers) -> list[str]:
+    out: list[str] = []
+    seen: set[tuple[int, int]] = set()
+
+    def walk(node: pikepdf.Object | None, level: int) -> None:
+        while isinstance(node, pikepdf.Dictionary) and node.objgen not in seen:
+            seen.add(node.objgen)
+            out.append(
+                f"{'  ' * level}{node.get('/Title', '')} -> {describe_action(pdf, node, pages)}"
+            )
+            walk(node.get("/First"), level + 1)
+            node = node.get("/Next")
+
+    root = pdf.Root.get("/Outlines")
+    if isinstance(root, pikepdf.Dictionary):
+        walk(root.get("/First"), 0)
+    return out
+
+
+def attachments(pdf: pikepdf.Pdf) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for name, spec in pdf.attachments.items():
+        f = spec.get_file()
+        out[name] = (
+            f"sha256 {hashlib.sha256(f.read_bytes()).hexdigest()[:16]}, type {f.mime_type or '-'}, "
+            f"relationship {spec.obj.get('/AFRelationship', '-')}"
+        )
+    return out
+
+
+def document_facts(pdf: pikepdf.Pdf) -> dict[str, Any]:
+    """Everything the structure layer compares, as plain data."""
+    pages = page_numbers(pdf)
+    info = {str(k): str(v) for k, v in pdf.docinfo.items()} if "/Info" in pdf.trailer else {}
+    struct_root = pdf.Root.get("/StructTreeRoot")
+    rolemap = struct_root.get("/RoleMap") if isinstance(struct_root, pikepdf.Dictionary) else None
+    return {
+        "links": links(pdf, pages),
+        "annotations": annotations(pdf),
+        "outline": outline(pdf, pages),
+        "tag_attributes": struct_attributes(pdf),
+        "catalog": {
+            **{k: plain(pdf.Root[k]) for k in CATALOG_KEYS if k in pdf.Root},
+            **catalog_actions(pdf, pages),
+        },
+        "rolemap": plain(rolemap) if rolemap is not None else {},
+        "info": {k: v for k, v in info.items() if k not in VOLATILE_INFO + TOOL_INFO},
+        "tool_info": {k: v for k, v in info.items() if k in TOOL_INFO},
+        "xmp": xmp_items(pdf, XMP_VOLATILE | XMP_TOOL),
+        "xmp_tool": {k: v for k, v in xmp_items(pdf, XMP_VOLATILE).items() if is_tool_path(k)},
+        "attachments": attachments(pdf),
+        "encryption": encryption_label(pdf),
+    }
+
+
+def page_geometry(path: pathlib.Path) -> list[str]:
+    out = run("pdfinfo", "-f", "1", "-l", "1000000", str(path))
+    sizes = re.findall(r"^Page\s+(\d+) size:\s*([\d.]+ x [\d.]+)", out, re.MULTILINE)
+    rots = dict(re.findall(r"^Page\s+(\d+) rot:\s*(\d+)", out, re.MULTILINE))
+    return [f"{size} pts, rotated {rots.get(n, '0')}" for n, size in sizes]
+
+
+def word(el: ET.Element) -> Word:
+    box = el.attrib
+    return (
+        el.text or "",
+        float(box["xMin"]),
+        float(box["yMin"]),
+        float(box["xMax"]),
+        float(box["yMax"]),
+    )
+
+
+def words(path: pathlib.Path) -> list[list[Word]]:
+    # pdftotext escapes the PDF's text in its XHTML; the same expat limits apply as for XMP.
+    root = ET.fromstring(run("pdftotext", "-bbox-layout", str(path), "-").encode())  # noqa: S314
+    return [[word(w) for w in page.iter(XHTML + "word")] for page in root.iter(XHTML + "page")]
+
+
+def fonts(path: pathlib.Path) -> set[tuple[str, str, str, str]]:
+    out: set[tuple[str, str, str, str]] = set()
+    for line in run("pdffonts", str(path)).splitlines()[2:]:
+        parts = line.rsplit(None, 5)
+        if len(parts) != 6:
+            continue
+        head, emb = parts[0].split(), parts[1]
+        name = re.sub(r"^[A-Z]{6}\+", "", head[0])
+        out.add(
+            (name, " ".join(head[1:-1]), head[-1], "embedded" if emb == "yes" else "not embedded")
+        )
+    return out
+
+
+def struct_tree(path: pathlib.Path) -> str:
+    # Object numbers of referenced annotations depend on serialisation, and element IDs
+    # on the producer's counters (Chrome's shift when a style tag is added). IDs are
+    # renumbered in order of appearance, so a reference such as a TD's /Headers still
+    # shows when it points at another element.
+    text = re.sub(r"Object \d+ \d+", "Object", run("pdfinfo", "-struct", str(path)))
+    ids = {
+        element_id: f"#{n}"
+        for n, element_id in enumerate(dict.fromkeys(re.findall(r"<([^<>\s]+)>:", text)), start=1)
+    }
+    if not ids:
+        return text
+    return re.sub(r"(?<=[<(])([^<>()\s]+)(?=[>)])", lambda m: ids.get(m[1], m[1]), text)
+
+
+def capped(items: list[str]) -> str:
+    more = len(items) - MAX_MESSAGES
+    return "; ".join(items[:MAX_MESSAGES]) + (f"; and {more} more" if more > 0 else "")
+
+
+def compare_lists(res: DocResult, cls: str, label: str, a: list[str], b: list[str]) -> None:
+    if a == b:
+        return
+    ca, cb = collections.Counter(a), collections.Counter(b)
+    removed, added = list((ca - cb).elements()), list((cb - ca).elements())
+    parts = [f"removed {x}" for x in removed] + [f"added {x}" for x in added]
+    res.add(cls, f"{label}: " + capped(parts or ["order changed"]))
+
+
+def compare_dicts(
+    res: DocResult, cls: str, label: str, a: Mapping[str, object], b: Mapping[str, object]
+) -> None:
+    keys = sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
+    if keys:
+        res.add(
+            cls,
+            f"{label}: "
+            + capped([f"{k} {a.get(k, '(none)')} -> {b.get(k, '(none)')}" for k in keys]),
+        )
+
+
+def compare_words(res: DocResult, base: list[list[Word]], head: list[list[Word]]) -> None:
+    bflat = [(p + 1, w) for p, page in enumerate(base) for w in page]
+    hflat = [(p + 1, w) for p, page in enumerate(head) for w in page]
+    btext, htext = [w[0] for _, w in bflat], [w[0] for _, w in hflat]
+    ops: Sequence[tuple[str, int, int, int, int]]
+    if btext == htext:
+        ops = [("equal", 0, len(btext), 0, len(htext))]
+    else:
+        ops = difflib.SequenceMatcher(None, btext, htext, autojunk=False).get_opcodes()
+    changes: list[str] = []
+    moved: list[tuple[float, str]] = []
+    repaged: list[str] = []
+    for tag, i1, i2, j1, j2 in ops:
+        if tag != "equal":
+            old, new = " ".join(btext[i1:i2]), " ".join(htext[j1:j2])
+            page = hflat[j1][0] if j1 < len(hflat) else bflat[i1][0]
+            changes.append(
+                f'page {page}: "{old}" -> "{new}"'
+                if old and new
+                else f'page {page}: removed "{old}"'
+                if old
+                else f'page {page}: added "{new}"'
+            )
+            continue
+        for k in range(i2 - i1):
+            (bp, b), (hp, h) = bflat[i1 + k], hflat[j1 + k]
+            if bp != hp:
+                repaged.append(f'"{b[0]}" from page {bp} to page {hp}')
+                continue
+            delta = max(abs(x - y) for x, y in zip(b[1:], h[1:], strict=True))
+            if delta > LAYOUT_TOLERANCE_PT:
+                moved.append((delta, f'"{b[0]}" on page {bp} by {delta:.2f} pt'))
+    if changes:
+        res.add("content", f"text changed ({len(changes)} places): " + capped(changes))
+    if repaged:
+        res.add(
+            "layout", f"page breaks moved, {len(repaged)} words on another page: " + capped(repaged)
+        )
+    if moved:
+        moved.sort(reverse=True)
+        res.add(
+            "layout",
+            f"{len(moved)} words moved by more than {LAYOUT_TOLERANCE_PT} pt: "
+            + capped([m for _, m in moved]),
+        )
+
+
+def text_diff(base: pathlib.Path, head: pathlib.Path) -> str:
+    a = run("pdftotext", "-layout", str(base), "-").splitlines()
+    b = run("pdftotext", "-layout", str(head), "-").splitlines()
+    lines = list(difflib.unified_diff(a, b, "base", "head", lineterm="", n=2))
+    if len(lines) > MAX_TEXT_DIFF_LINES:
+        lines = [*lines[:MAX_TEXT_DIFF_LINES], f"... {len(lines) - MAX_TEXT_DIFF_LINES} more lines"]
+    return "\n".join(lines)
+
+
+def rasterise(path: pathlib.Path, outdir: pathlib.Path, prefix: str) -> list[pathlib.Path]:
+    run("pdftoppm", "-r", str(DPI), "-png", str(path), str(outdir / prefix))
+    return sorted(outdir.glob(f"{prefix}-*.png"), key=lambda p: int(p.stem.rsplit("-", 1)[1]))
+
+
+def compare_raster(
+    res: DocResult, base: pathlib.Path, head: pathlib.Path, tmp: pathlib.Path
+) -> None:
+    changed: list[str] = []
+    # A page on one side only is a page count finding already.
+    pairs = zip(rasterise(base, tmp, "base"), rasterise(head, tmp, "head"), strict=False)
+    for n, (a, b) in enumerate(pairs, start=1):
+        diff = pixels.compare_files(a, b, tolerance=0)
+        if diff.identical:
+            continue
+        changed.append(f"page {n}: {diff.summary}")
+        if len(res.visuals) < MAX_VISUAL_PAGES:
+            res.visuals.append(
+                Visual(f"page {n}", a.read_bytes(), b.read_bytes(), diff.overlay_png)
+            )
+    if changed:
+        res.add("raster", f"{len(changed)} pages differ at {DPI} dpi: " + capped(changed))
+
+
+def readable_copy(
+    pdf: pikepdf.Pdf, path: pathlib.Path, tmp: pathlib.Path, label: str
+) -> pathlib.Path:
+    """poppler reads the original; an encrypted file is decrypted to a copy first."""
+    if not pdf.is_encrypted:
+        return path
+    copy = tmp / f"{label}-decrypted.pdf"
+    pdf.save(copy)
+    return copy
+
+
+def compare(
+    res: DocResult,
+    base: pathlib.Path,
+    head: pathlib.Path,
+    passwords: list[str],
+    critical_attachments: Collection[str] = (),
+) -> None:
+    """critical_attachments: attachment names, matched without case, whose loss is a checks
+    finding, the block class, instead of a structure one."""
+    opened = {}
+    for label, path in (("base", base), ("head", head)):
+        try:
+            opened[label] = open_pdf(path, passwords)
+        except (pikepdf.PdfError, pikepdf.PasswordError) as e:
+            res.add("error", f"the {label} output is not a readable PDF: {e}")
+    if len(opened) < 2:
+        res.head_hash = "error:unreadable" if "head" not in opened else "error:base-unreadable"
+        for pdf, _ in opened.values():
+            pdf.close()
+        return
+    (bpdf, bpw), (hpdf, hpw) = opened["base"], opened["head"]
+    try:
+        res.head_hash = normalised_hash(head, hpw, drop_tool=False)
+        if normalised_hash(base, bpw, drop_tool=False) == res.head_hash:
+            return
+        res.base_pages, res.head_pages = len(bpdf.pages), len(hpdf.pages)
+        bfacts, hfacts = document_facts(bpdf), document_facts(hpdf)
+        if normalised_hash(base, bpw, drop_tool=True) == normalised_hash(head, hpw, drop_tool=True):
+            compare_dicts(
+                res,
+                "metadata",
+                "producer",
+                bfacts["tool_info"] | bfacts["xmp_tool"],
+                hfacts["tool_info"] | hfacts["xmp_tool"],
+            )
+            if not res.findings:
+                res.add("metadata", "Producer or Creator differ")
+            return
+        with tempfile.TemporaryDirectory() as t:
+            tmp = pathlib.Path(t)
+            bread, hread = (
+                readable_copy(bpdf, base, tmp, "base"),
+                readable_copy(hpdf, head, tmp, "head"),
+            )
+            try:
+                compare_layers(res, bfacts, hfacts, bread, hread, tmp, critical_attachments)
+            except ToolFailed as e:
+                res.add("error", f"poppler cannot read one side: {e}")
+    finally:
+        bpdf.close()
+        hpdf.close()
+
+
+def compare_layers(
+    res: DocResult,
+    bfacts: dict[str, Any],
+    hfacts: dict[str, Any],
+    base: pathlib.Path,
+    head: pathlib.Path,
+    tmp: pathlib.Path,
+    critical_attachments: Collection[str] = (),
+) -> None:
+    if res.base_pages != res.head_pages:
+        res.add("layout", f"page count {res.base_pages} -> {res.head_pages}")
+    bgeo, hgeo = page_geometry(base), page_geometry(head)
+    # A page on one side only is a page count finding already.
+    pairs = enumerate(zip(bgeo, hgeo, strict=False), start=1)
+    geo = [f"page {n} {a} -> {b}" for n, (a, b) in pairs if a != b]
+    if geo:
+        res.add("layout", "page size or rotation changed: " + capped(geo))
+    compare_words(res, words(base), words(head))
+    bf, hf = fonts(base), fonts(head)
+    if bf != hf:
+        res.add(
+            "fonts",
+            "fonts: "
+            + capped(
+                [f"removed {', '.join(f)}" for f in sorted(bf - hf)]
+                + [f"added {', '.join(f)}" for f in sorted(hf - bf)]
+            ),
+        )
+    for key in ("links", "annotations", "outline", "tag_attributes"):
+        compare_lists(res, "structure", key.replace("_", " "), bfacts[key], hfacts[key])
+    bs, hs = struct_tree(base), struct_tree(head)
+    if bs != hs:
+        diff = [
+            l
+            for l in difflib.unified_diff(bs.splitlines(), hs.splitlines(), lineterm="", n=0)
+            if l[:1] in "+-" and l[:3] not in ("+++", "---")
+        ]
+        res.add("structure", "tag tree changed: " + capped([d.strip() for d in diff]))
+    for key in ("catalog", "rolemap", "info", "xmp"):
+        compare_dicts(res, "structure", key, bfacts[key], hfacts[key])
+    if bfacts["encryption"] != hfacts["encryption"]:
+        res.add("structure", f"encryption {bfacts['encryption']} -> {hfacts['encryption']}")
+    ba, ha = bfacts["attachments"], hfacts["attachments"]
+    critical = {n.lower() for n in critical_attachments}
+    for name in sorted(ba.keys() - ha.keys()):
+        if name.lower() in critical:
+            res.add("checks", f"critical attachment {name} missing")
+        else:
+            res.add("structure", f"attachment {name} missing")
+    compare_dicts(res, "structure", "attachments", {k: v for k, v in ba.items() if k in ha}, ha)
+    compare_dicts(
+        res,
+        "metadata",
+        "producer",
+        bfacts["tool_info"] | bfacts["xmp_tool"],
+        hfacts["tool_info"] | hfacts["xmp_tool"],
+    )
+    compare_raster(res, base, head, tmp)
+    if any(f.cls not in ("metadata",) for f in res.findings):
+        res.text_diff = text_diff(base, head)
+    else:
+        res.add(
+            "unexplained",
+            "the bytes differ, but text, positions, fonts, structure and pixels "
+            f"at {DPI} dpi are equal",
+        )

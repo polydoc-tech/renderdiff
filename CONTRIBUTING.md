@@ -19,7 +19,8 @@ An issue or pull request outside the scope is closed with a pointer to this sect
 
 ## Setup and checks
 
-You need [uv](https://docs.astral.sh/uv/).
+You need [uv](https://docs.astral.sh/uv/), and for the tests poppler's command-line tools
+(`apt install poppler-utils` on Debian and Ubuntu, `brew install poppler` on macOS).
 
 ```bash
 uv sync                      # create .venv with the locked development tools
@@ -28,6 +29,14 @@ uv run ruff check            # lint
 uv run ruff format --check   # formatting
 uv run mypy                  # types, strict on src/
 ```
+
+## Test fixtures
+
+The PDFs and screenshots in `tests/fixtures/` are rendered from the HTML in
+`tests/fixtures/src/` by `python scripts/render_fixtures.py` (Linux x86-64), with the Chrome for
+Testing build and the fonts that the script pins; `tests/fixtures/provenance.json` records them.
+The tests check how the fixtures relate to each other, so after a re-render the whole suite must
+still pass unchanged.
 
 ## The pull request body
 

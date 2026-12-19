@@ -21,7 +21,11 @@ classifiers = [
   "Programming Language :: Python :: 3.15",
   "Topic :: Software Development :: Testing",
 ]
-dependencies = []
+dependencies = [
+  "numpy>=2.1",
+  "pikepdf>=9.4",
+  "pillow>=11.0",
+]
 
 [project.scripts]
 renderdiff = "renderdiff.__main__:main"
@@ -59,14 +63,20 @@ extend-select = ["B", "UP", "SIM", "PTH", "S", "RUF"]
 
 [tool.mypy]
 strict = true
-files = ["src", "tests"]
+files = ["src", "tests", "scripts"]
 
+# tests/ has no __init__.py, so mypy names its modules without a "tests." prefix, and an
+# override takes no wildcard but a trailing ".*": each test module is listed by name.
 [[tool.mypy.overrides]]
-module = "tests.*"
+module = ["conftest", "helpers", "test_accept", "test_cli", "test_image", "test_main", "test_pdf"]
 disallow_untyped_defs = false
+disallow_incomplete_defs = false
+disallow_untyped_calls = false
 
 [tool.pytest.ini_options]
 addopts = ["--import-mode=importlib", "-ra", "--strict-markers"]
+# For tests/helpers.py, which importlib mode does not put on the path.
+pythonpath = ["tests"]
 testpaths = ["tests"]
 filterwarnings = ["error"]
 
