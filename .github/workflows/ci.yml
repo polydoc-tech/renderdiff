@@ -120,6 +120,58 @@ jobs:
           test "$status" = 1
           python3 -c 'import json, sys; s = json.load(open(sys.argv[1], encoding="utf-8")); assert s["verdict"] == "review", s["verdict"]' out/text/summary.json
 
+  # The recipe in examples/chrome-upgrade/, run as its README shows: Chrome 158 against 159
+  # finds the Dutch "IJ" and nothing else that needs a review, the canary is seen in every
+  # page, and once the diff is accepted the same run passes.
+  recipe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: poppler's command-line tools, which the comparator runs
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
+      - run: uv sync --locked --no-editable
+      # Chrome for Testing publishes no checksums, so these are the hashes of the archives as
+      # first downloaded on 2026-12-19.
+      - name: Two Chrome for Testing builds, checked against their hashes
+        run: |
+          fetch() {
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/$1.zip" \
+              "https://storage.googleapis.com/chrome-for-testing-public/$1/linux64/chrome-headless-shell-linux64.zip"
+            echo "$2  $RUNNER_TEMP/$1.zip" | sha256sum --check --strict
+            unzip -q -d "$RUNNER_TEMP/$1" "$RUNNER_TEMP/$1.zip"
+          }
+          fetch 158.0.8127.88 63401333cc587645bfaeea7f0c90958b327d249251e23954a47f30112ca23d5b
+          fetch 159.0.8154.112 698e182d4e1144476a76e1453057a7cd8b4a5532270ff8813942df620b02a802
+      - name: The recipe finds the Dutch IJ, and passes once it is accepted
+        run: |
+          export PATH="$PWD/.venv/bin:$PATH"
+          base="$RUNNER_TEMP/158.0.8127.88/chrome-headless-shell-linux64/chrome-headless-shell"
+          head="$RUNNER_TEMP/159.0.8154.112/chrome-headless-shell-linux64/chrome-headless-shell"
+          status=0
+          examples/chrome-upgrade/recipe.sh "$base" "$head" "$RUNNER_TEMP/first" || status=$?
+          test "$status" = 1
+          python3 - "$RUNNER_TEMP/first/report/summary.json" <<'EOF'
+          import json, sys
+          docs = {d["id"]: d for d in json.load(open(sys.argv[1], encoding="utf-8"))["docs"]}
+          assert sorted(docs) == ["en.pdf", "nl.pdf"], sorted(docs)
+          assert docs["en.pdf"]["classes"] == ["metadata"], docs["en.pdf"]["classes"]
+          nl = docs["nl.pdf"]
+          assert nl["class"] == "content" and nl["open"], nl
+          words = [f["message"] for f in nl["findings"] if f["layer"] == "words" and f["class"] == "content"]
+          assert words and '"Ijsselmeer" -> "IJsselmeer"' in words[0], words
+          EOF
+          renderdiff accept "$RUNNER_TEMP/first/report" --id nl.pdf \
+            --reason 'Chrome 159 capitalises Dutch "ij" as "IJ", as CSS Text 3 asks.' \
+            --accepted "$RUNNER_TEMP/accepted.json"
+          examples/chrome-upgrade/recipe.sh "$base" "$head" "$RUNNER_TEMP/second" \
+            --accepted "$RUNNER_TEMP/accepted.json"
+
   guard:
     uses: polydoc-tech/.github/.github/workflows/guard.yml@ca0f3f3d53580a64468ac6b43f6d50d1dbcb561a # main
     with:
@@ -130,16 +182,18 @@ jobs:
   # rulesets require each guard job by its own name, as in the other polydoc-tech repos.
   ci-ok:
     if: ${{ always() }}
-    needs: [lint, test, test-poppler-floor, docker]
+    needs: [lint, test, test-poppler-floor, docker, recipe]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Every lint, test and docker job passed
+      - name: Every lint, test, docker and recipe job passed
         env:
           LINT: ${{ needs.lint.result }}
           TEST: ${{ needs.test.result }}
           POPPLER_FLOOR: ${{ needs.test-poppler-floor.result }}
           DOCKER: ${{ needs.docker.result }}
+          RECIPE: ${{ needs.recipe.result }}
         run: |
           test "$LINT" = success && test "$TEST" = success \
-            && test "$POPPLER_FLOOR" = success && test "$DOCKER" = success
+            && test "$POPPLER_FLOOR" = success && test "$DOCKER" = success \
+            && test "$RECIPE" = success

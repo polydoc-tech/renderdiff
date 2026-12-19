@@ -5,8 +5,8 @@ body:
   - type: markdown
     attributes:
       value: >-
-        Please check the scope in CONTRIBUTING.md first: a request outside it is closed with a
-        pointer there.
+        Please check the Scope section of the README first: a request outside it is closed
+        with a pointer there.
   - type: textarea
     id: problem
     attributes:
