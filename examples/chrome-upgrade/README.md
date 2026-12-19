@@ -25,6 +25,12 @@ examples/chrome-upgrade/recipe.sh \
 The third argument is a new or empty directory for the PDFs and the reports. Options after it
 go to `renderdiff compare`, such as `--accepted accepted.json`.
 
+On Ubuntu 23.10 and newer, Chrome can stop with "No usable sandbox!", because AppArmor blocks
+the user namespaces its sandbox needs. Chromium's
+[AppArmor notes](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)
+give the ways to allow them. CI, on a runner that is thrown away after the job, turns the
+restriction off. The recipe does not pass `--no-sandbox`.
+
 ## What it finds
 
 Chrome 159 capitalises the Dutch "ij" as "IJ" under `text-transform: capitalize`, as

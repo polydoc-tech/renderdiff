@@ -148,6 +148,12 @@ jobs:
           }
           fetch 158.0.8127.88 63401333cc587645bfaeea7f0c90958b327d249251e23954a47f30112ca23d5b
           fetch 159.0.8154.112 698e182d4e1144476a76e1453057a7cd8b4a5532270ff8813942df620b02a802
+      # Ubuntu's AppArmor blocks the user namespaces Chrome's sandbox needs ("No usable
+      # sandbox!"), and the recipe keeps the sandbox on. This is Chromium's first option, which
+      # turns the restriction off for the whole machine: the runner is thrown away after the job.
+      # https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md
+      - name: Chrome's sandbox may use user namespaces on this runner
+        run: echo 0 | sudo tee /proc/sys/kernel/apparmor_restrict_unprivileged_userns
       - name: The recipe finds the Dutch IJ, and passes once it is accepted
         run: |
           export PATH="$PWD/.venv/bin:$PATH"
