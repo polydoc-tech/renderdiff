@@ -2,14 +2,8 @@
 
 ## Scope
 
-In scope: comparing two renders of the same documents (PDF, PNG, JPEG, WebP) and classifying
-each difference; accepting reviewed differences; JSON, Markdown, HTML and JUnit XML output.
-
-Out of scope: rendering documents; comparing two different documents for meaning; OCR; other
-formats such as SVG, DOCX or HTML; a GUI, a server or a hosted service; a published container
-image; a stable Python API in 0.x.
-
-An issue or pull request outside the scope is closed with a pointer to this section.
+The README's [Scope](README.md#scope) says what renderdiff does and does not do. An issue or pull
+request outside it is closed with a pointer there.
 
 ## Before you start
 
@@ -37,6 +31,13 @@ The PDFs and screenshots in `tests/fixtures/` are rendered from the HTML in
 Testing build and the fonts that the script pins; `tests/fixtures/provenance.json` records them.
 The tests check how the fixtures relate to each other, so after a re-render the whole suite must
 still pass unchanged.
+
+## Docs and the recipe
+
+The README is the documentation, together with [docs/determinism.md](docs/determinism.md) and the
+recipe in [examples/chrome-upgrade/](examples/chrome-upgrade/). CI runs the recipe on every pull
+request, with the two Chrome builds its job pins, and checks what it finds: a change to the recipe
+or to what the README says about it changes both.
 
 ## File formats
 

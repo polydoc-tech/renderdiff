@@ -1,18 +1,89 @@
 # renderdiff
 
-renderdiff is a command-line tool that compares two renders of the same documents, a base and a
-head, and says how each document changed. It reads PDFs and screenshots (PNG, JPEG, WebP). Every
-difference gets a class, and a diff that a person has read and accepted is recorded in
-`accepted.json`, with the reason. The command fails while any unaccepted diff is left.
+renderdiff compares two renders of the same documents, a base and a head, and says how each
+document changed: its text, its layout, its fonts, its structure, or only its pixels. It reads
+PDFs and screenshots (PNG, JPEG, WebP), and is made for the day a renderer changes: a new Chrome,
+a new PDF library, a new container image. Every difference gets a class. A person reads it and
+accepts it in `accepted.json` with a written reason; until then the command fails.
 
-It has no release yet. To run it from a checkout, set up the development environment in
-[CONTRIBUTING.md](CONTRIBUTING.md) and use `uv run renderdiff`, or build the image in
-[Run it in a container](#run-it-in-a-container). It needs Python 3.13 or newer and poppler 22.12 or
-newer, whose command-line tools (`pdfinfo`, `pdffonts`, `pdftotext`, `pdftoppm`) it runs. CI tests
-it on Linux only: on Python 3.13 and 3.15, on the oldest dependency versions `pyproject.toml`
-allows, and on poppler 22.12.0.
+renderdiff started as the check PolyDoc runs on every Chrome upgrade of its HTML-to-PDF API. On
+the upgrade to Chrome 159, that check found that Chrome now capitalises the Dutch "ij" as "IJ"
+under `text-transform: capitalize`, as [CSS Text 3](https://www.w3.org/TR/css-text-3/#text-transform-mapping)
+asks: in a Dutch heading, Chrome 158 prints "ijsselmeer" as "Ijsselmeer" and Chrome 159 as
+"IJsselmeer". The [Chrome upgrade recipe](https://github.com/polydoc-tech/renderdiff/tree/main/examples/chrome-upgrade/) finds that change with two
+Chrome for Testing builds, and CI runs it on every pull request.
 
-## Run it
+## Install
+
+> renderdiff has no release yet. Until it is on PyPI, run `pipx install .` or `uv tool install .`
+> in a checkout of this repository instead of the command below, or build the
+> [container](#run-it-in-a-container).
+
+```sh
+pipx install renderdiff        # or: uv tool install renderdiff
+```
+
+It needs Python 3.13 or newer. For PDFs it needs poppler 22.12 or newer, whose command-line tools
+(`pdfinfo`, `pdffonts`, `pdftotext`, `pdftoppm`) it runs; screenshots alone need no poppler.
+
+| System | poppler |
+|---|---|
+| Debian, Ubuntu | `sudo apt install poppler-utils` |
+| macOS | `brew install poppler` |
+| Windows, or anywhere else | `conda install -c conda-forge poppler` |
+
+CI tests renderdiff on Linux only: on Python 3.13 and 3.15, on the oldest dependency versions
+`pyproject.toml` allows, and on poppler 22.12.0. macOS and Windows are untested.
+
+## Quick start
+
+Compare two files:
+
+```sh
+renderdiff compare before.pdf after.pdf
+```
+
+Two files are one document, whatever their names. renderdiff prints a summary, writes a report to
+`renderdiff-out/`, and exits 1 when the document changed in a way a person should review. Open
+`renderdiff-out/report.html` to see what changed, page by page.
+
+Compare two directories, such as the output of a renderer before and after an upgrade:
+
+```sh
+renderdiff compare base head
+```
+
+Every PDF and screenshot in them is a document, and its path below `base` or `head` is its id. For
+the [Chrome upgrade recipe](https://github.com/polydoc-tech/renderdiff/tree/main/examples/chrome-upgrade/), the summary reads:
+
+```
+## Render diff: review needed
+
+Base: `unknown`. Head: `unknown`.
+
+| Class | Documents |
+|---|---|
+| metadata | 1 |
+| content | 1 |
+
+### Needs a decision (1)
+
+- `nl.pdf` **content**: `text changed (2 places): page 1: "Ijsselmeer" -> "IJsselmeer"; page 1: "Ijmuiden" -> "IJmuiden"`
+```
+
+`metadata` counts a document in which only the Producer or Creator changed, which needs no
+action. Once you have read the diff and found it correct, accept it, and run the comparison again
+with `accepted.json`:
+
+```sh
+renderdiff accept renderdiff-out --id nl.pdf \
+  --reason 'Chrome 159 capitalises Dutch "ij" as "IJ", as CSS Text 3 asks.'
+renderdiff compare base head --accepted accepted.json
+```
+
+The second run exits 0. Commit `accepted.json` with the change that caused the diff.
+
+## Commands and output
 
 ```sh
 renderdiff compare BASE HEAD [--out DIR] [--accepted FILE] [--fail-on review|block|never]
@@ -98,89 +169,8 @@ XMP dates, XMP document ID and trailer `/ID`, and compare identical. WeasyPrint 
 same bytes twice for the same HTML (checked 2026-12-19). Other producers are untested.
 
 The layout tolerance (0.5 pt) and the lossy tolerance (16 per channel) are provisional. They are
-`LAYOUT_TOLERANCE_PT` in [src/renderdiff/pdf.py](src/renderdiff/pdf.py) and
-`LOSSY_CHANNEL_TOLERANCE` in [src/renderdiff/image.py](src/renderdiff/image.py).
-
-## Limits
-
-Each cap protects the machine from a document built to use up memory or time. A document that
-hits one gets an `error` finding on the layer `limits`, and is never reported as identical. The
-caps are on by default; raise one with its flag when a document of yours needs it.
-
-| Cap | Default | Flag |
-|---|---|---|
-| Pixels of a screenshot, or of a PDF page at 100 dpi | 50000000 | `--max-pixels` |
-| Pages of a PDF | 10000 | `--max-pages` |
-| Time a poppler program may take per page it reads, with at least 60 seconds a call | 5 seconds | `--page-timeout` |
-| Bytes a poppler program may print in one call | 268435456 | `--max-text-bytes` |
-| Memory a poppler program may use, in bytes of address space (Linux only) | 2147483648 | `--max-poppler-memory` |
-| Steps of a word, text or tag tree diff | 1000000000 | `--max-diff-steps` |
-| Bytes the streams of a PDF may decode to, one stream and all together | 1073741824 | `--max-decoded-bytes` |
-
-A pair of images at the pixel cap takes about 2.4 GB of memory. A page over the pixel cap is
-refused before poppler renders it. Pages are rendered in batches of at most 268435456 bytes of
-images, both sides together, and each batch is deleted once compared. A page pair larger than that
-is a batch of its own: at the pixel cap it takes 300 MB.
-
-A diff at the step cap takes about 40 seconds. Over the cap, the words or the tag tree are not
-compared, and the text diff in `report.html` says why it is missing.
-
-A PDF is decoded by qpdf, which stops a stream at the decoding cap, and the streams count together
-while the normalised PDF is hashed. qpdf cannot stop an LZW stream early, so before decoding, an
-LZW stream counts as the most its filters could make of it: 2,560 bytes for each byte it holds, for
-LZW alone. qpdf decodes an object stream or a cross-reference stream before that check can see
-it, so on Linux qpdf reads each PDF in a child process whose memory may grow by twice the decoding
-cap and 2147483648 bytes more. A PDF that needs more is an error on the decoding cap. On macOS
-and Windows, which cannot cap a process's memory this way, such a stream is decoded before it is
-counted. A finding's message is cut to 2,000 characters.
-
-renderdiff runs `pdfinfo`, `pdffonts`, `pdftotext` and `pdftoppm` by absolute path. It looks for
-them only in `--poppler-path` when given, and otherwise in the absolute directories on `PATH`. A
-relative entry of `PATH`, such as `.`, is skipped, so a program planted in a checkout does not run.
-`summary.json` records the paths it used. When the inputs hold
-a PDF and poppler is missing, the run stops at the start with an install hint.
-
-Input that would make a report unsafe is trouble (exit 2), not a finding:
-
-- a file, or a `results.json`, that leads outside its `BASE` or `HEAD` directory through a
-  symlink;
-- a document id with a control character, a line break or a bidirectional control;
-- an `--out` that is a symlink, or lies in one below the current directory.
-
-## Using it safely
-
-- Run it with no network. It needs none. [Run it in a container](#run-it-in-a-container) also
-  bounds its memory, its processes and where it can write.
-- `report.html` holds images of the pages compared, so treat it as confidential as the documents.
-  It runs no script and loads nothing: its Content Security Policy allows inline styles and
-  `data:` images only.
-- `summary.md` quotes every value that comes from a document, a file name or `results.json` in a
-  code span, on one line, with control and bidirectional characters replaced. Pasted into a pull
-  request, it renders no link, image, HTML or mention, and printed in a CI log it starts no
-  command.
-- Run `accept` only on an output directory from a run you trust. `accept` takes whatever
-  `accept-candidates.json` holds and prints each entry it adds, with its classes and output.
-
-## Run it in a container
-
-The [Dockerfile](Dockerfile) builds an image with renderdiff and poppler from a checkout. No image
-is published.
-
-```sh
-docker build --tag renderdiff .
-docker run --rm --network none --read-only --tmpfs /tmp:size=1g --cap-drop ALL \
-  --security-opt no-new-privileges --memory 4g --pids-limit 64 \
-  --user "$(id -u):$(id -g)" --volume "$PWD:/work" \
-  renderdiff compare base head
-```
-
-The container sees the current directory as `/work`, so `BASE`, `HEAD`, `--out` and
-`--accepted` are paths below it. The flags bound what the caps in [Limits](#limits) do not: no
-network, no capabilities, writes only to the current directory and `/tmp`, 64 processes, and 4 GB
-of memory. The memory covers a pair of images at the pixel cap (about 2.4 GB) and `/tmp`, where
-the rendered pages go: files in a tmpfs count as memory, so `/tmp` gets 1 GB. A document whose
-pages do not fit there gets an `error` finding, and the run goes on. CI runs this command on every
-pull request.
+`LAYOUT_TOLERANCE_PT` in [src/renderdiff/pdf.py](https://github.com/polydoc-tech/renderdiff/blob/main/src/renderdiff/pdf.py) and
+`LOSSY_CHANNEL_TOLERANCE` in [src/renderdiff/image.py](https://github.com/polydoc-tech/renderdiff/blob/main/src/renderdiff/image.py).
 
 ## Accepting a diff
 
@@ -239,18 +229,145 @@ summary and can be removed. An entry whose output matches but whose classes do n
 document is not listed there: the document stays open, and the summary names the classes the entry
 lacks.
 
+## Using it in CI
+
+renderdiff compares, and your pipeline renders: a job renders base and head with the two
+renderer versions, then runs `renderdiff compare`. On GitHub Actions, the steps after the
+rendering can be as below. Until renderdiff is on PyPI, install it from a checkout instead (see
+[Install](#install)). Commit an `accepted.json` before the first run: with no entries, it reads
+`{"version": 2, "entries": []}`.
+
+```yaml
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
+      - run: pipx install renderdiff
+      - run: renderdiff compare base head --accepted accepted.json >> "$GITHUB_STEP_SUMMARY"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: renderdiff
+          path: renderdiff-out/
+```
+
+The summary shows on the run's page, and the report is an artifact. GitHub lets people with read
+access to the repository download its artifacts, and `report.html` holds images of every page
+compared: in a public repository, upload it only when the documents may be public. Other CI
+systems can read `junit.xml`.
+
+The [Chrome upgrade recipe](https://github.com/polydoc-tech/renderdiff/tree/main/examples/chrome-upgrade/) renders with two Chrome for Testing
+builds and adds the canary below; CI runs it on every pull request.
+
+### The canary
+
+A gate that has never failed proves little. A head that was never rendered again, a cache that
+served the old file, or a path that points at base again all come back as no difference. The
+canary tests the gate itself: plant a visible change in head, such as a CSS rule that adds a
+line of text to every page, and expect every document to come back with an open difference
+(exit 1, and `"open": true` for each document in `summary.json`). The recipe runs it after every
+comparison.
+
+Before you trust a gate, also render base twice and compare the two. Every difference there
+comes from the renderer, not from a change. [docs/determinism.md](https://github.com/polydoc-tech/renderdiff/blob/main/docs/determinism.md) says
+where such differences come from and how to remove them.
+
+### Run it in a container
+
+The [Dockerfile](https://github.com/polydoc-tech/renderdiff/blob/main/Dockerfile) builds an image with renderdiff and poppler from a checkout. No image
+is published.
+
+```sh
+docker build --tag renderdiff .
+docker run --rm --network none --read-only --tmpfs /tmp:size=1g --cap-drop ALL \
+  --security-opt no-new-privileges --memory 4g --pids-limit 64 \
+  --user "$(id -u):$(id -g)" --volume "$PWD:/work" \
+  renderdiff compare base head
+```
+
+The container sees the current directory as `/work`, so `BASE`, `HEAD`, `--out` and
+`--accepted` are paths below it. The flags bound what the caps in [Limits](#limits) do not: no
+network, no capabilities, writes only to the current directory and `/tmp`, 64 processes, and 4 GB
+of memory. The memory covers a pair of images at the pixel cap (about 2.4 GB) and `/tmp`, where
+the rendered pages go: files in a tmpfs count as memory, so `/tmp` gets 1 GB. A document whose
+pages do not fit there gets an `error` finding, and the run goes on. CI runs this command on every
+pull request.
+
+## Limits
+
+Each cap protects the machine from a document built to use up memory or time. A document that
+hits one gets an `error` finding, and is never reported as identical. The finding is on the layer
+`limits`, except for the poppler memory cap below. The caps are on by default; raise one with its
+flag when a document of yours needs it.
+
+| Cap | Default | Flag |
+|---|---|---|
+| Pixels of a screenshot, or of a PDF page at 100 dpi | 50000000 | `--max-pixels` |
+| Pages of a PDF | 10000 | `--max-pages` |
+| Time a poppler program may take per page it reads, with at least 60 seconds a call | 5 seconds | `--page-timeout` |
+| Bytes a poppler program may print in one call | 268435456 | `--max-text-bytes` |
+| Memory a poppler program may use, in bytes of address space (Linux only) | 2147483648 | `--max-poppler-memory` |
+| Steps of a word, text or tag tree diff | 1000000000 | `--max-diff-steps` |
+| Bytes the streams of a PDF may decode to, one stream and all together | 1073741824 | `--max-decoded-bytes` |
+
+A pair of images at the pixel cap takes about 2.4 GB of memory. A page over the pixel cap is
+refused before poppler renders it. Pages are rendered in batches of at most 268435456 bytes of
+images, both sides together, and each batch is deleted once compared. A page pair larger than that
+is a batch of its own: at the pixel cap it takes 300 MB.
+
+A poppler program at the memory cap gets no more memory. When it fails for that reason,
+renderdiff cannot tell it from any other failure of the program, so the document gets an `error`
+finding on the layer `read`. When the program was ended by a signal, the message says it may have
+hit the cap.
+
+A diff at the step cap takes about 40 seconds. Over the cap, the words or the tag tree are not
+compared, and the text diff in `report.html` says why it is missing.
+
+A PDF is decoded by qpdf, which stops a stream at the decoding cap, and the streams count together
+while the normalised PDF is hashed. qpdf cannot stop an LZW stream early, so before decoding, an
+LZW stream counts as the most its filters could make of it: 2,560 bytes for each byte it holds, for
+LZW alone. qpdf decodes an object stream or a cross-reference stream before that check can see
+it, so on Linux qpdf reads each PDF in a child process whose memory may grow by twice the decoding
+cap and 2147483648 bytes more. A PDF that needs more is an error on the decoding cap. On macOS
+and Windows, which cannot cap a process's memory this way, such a stream is decoded before it is
+counted. A finding's message is cut to 2,000 characters.
+
+renderdiff runs `pdfinfo`, `pdffonts`, `pdftotext` and `pdftoppm` by absolute path. It looks for
+them only in `--poppler-path` when given, and otherwise in the absolute directories on `PATH`. A
+relative entry of `PATH`, such as `.`, is skipped, so a program planted in a checkout does not run.
+`summary.json` records the paths it used. When the inputs hold
+a PDF and poppler is missing, the run stops at the start with an install hint.
+
+Input that would make a report unsafe is trouble (exit 2), not a finding:
+
+- a file, or a `results.json`, that leads outside its `BASE` or `HEAD` directory through a
+  symlink;
+- a document id with a control character, a line break or a bidirectional control;
+- an `--out` that is a symlink, or lies in one below the current directory.
+
+## Using it safely
+
+- Run it with no network. It needs none. [Run it in a container](#run-it-in-a-container) also
+  bounds its memory, its processes and where it can write.
+- `report.html` holds images of the pages compared, so treat it as confidential as the documents.
+  It runs no script and loads nothing: its Content Security Policy allows inline styles and
+  `data:` images only.
+- `summary.md` quotes every value that comes from a document, a file name or `results.json` in a
+  code span, on one line, with control and bidirectional characters replaced. Pasted into a pull
+  request, it renders no link, image, HTML or mention, and printed in a CI log it starts no
+  command.
+- Run `accept` only on an output directory from a run you trust. `accept` takes whatever
+  `accept-candidates.json` holds and prints each entry it adds, with its classes and output.
+
 ## Formats
 
-Each JSON file renderdiff reads or writes has a JSON Schema in [schemas/](schemas/). The tests
+Each JSON file renderdiff reads or writes has a JSON Schema in [schemas/](https://github.com/polydoc-tech/renderdiff/tree/main/schemas/). The tests
 check the summaries and candidates they read back against them, and check that the code and the
 schemas accept and refuse the same `results.json` files and `accepted.json` entries:
 
-- `results.json`, version 1: [schemas/results-1.json](schemas/results-1.json). Its fields are also
-  described in [src/renderdiff/inputs.py](src/renderdiff/inputs.py). `"version": 1` is optional.
-- `accepted.json`, version 2: [schemas/accepted-2.json](schemas/accepted-2.json).
-- `accept-candidates.json`, version 2: [schemas/candidates-2.json](schemas/candidates-2.json). It
+- `results.json`, version 1: [schemas/results-1.json](https://github.com/polydoc-tech/renderdiff/blob/main/schemas/results-1.json). Its fields are also
+  described in [src/renderdiff/inputs.py](https://github.com/polydoc-tech/renderdiff/blob/main/src/renderdiff/inputs.py). `"version": 1` is optional.
+- `accepted.json`, version 2: [schemas/accepted-2.json](https://github.com/polydoc-tech/renderdiff/blob/main/schemas/accepted-2.json).
+- `accept-candidates.json`, version 2: [schemas/candidates-2.json](https://github.com/polydoc-tech/renderdiff/blob/main/schemas/candidates-2.json). It
   differs from `accepted.json` only in its empty reasons.
-- `summary.json`, `renderdiff-summary/1`: [schemas/summary-1.json](schemas/summary-1.json).
+- `summary.json`, `renderdiff-summary/1`: [schemas/summary-1.json](https://github.com/polydoc-tech/renderdiff/blob/main/schemas/summary-1.json).
 
 `summary.json` holds the tool's version, its normalisers, the versions of pikepdf, qpdf, Pillow,
 numpy, poppler and expat, and the poppler programs it ran; the settings of the run, caps included; the `verdict` (`pass`, `review` or `block`); the
@@ -297,4 +414,43 @@ document's class and output as properties, and for an accepted one the reason an
 | `pixels` | A screenshot's decoded pixels. | `changed_px`, `max_delta`, `tolerance` |
 | `limits` | The caps in [Limits](#limits). | `limit` (`pixels`, `pages`, `seconds`, `text_bytes`, `diff_steps` or `decoded_bytes`), `cap`, `value`, `side` |
 
-Licence: [MIT](LICENSE).
+## Scope
+
+In scope: comparing two renders of the same documents (PDF, PNG, JPEG, WebP) and classifying
+each difference; accepting reviewed differences; JSON, Markdown, HTML and JUnit XML output.
+
+Out of scope: rendering documents (the recipe shows how to do that around renderdiff); comparing
+two different documents for meaning; OCR; other formats such as SVG, DOCX or HTML; a GUI, a server
+or a hosted service; a published container image; a stable Python API in 0.x; poppler older than
+22.12.
+
+An issue or pull request outside the scope is closed with a pointer to this section.
+
+## Support
+
+renderdiff has one maintainer and is supported on a best-effort basis, with no response time for
+questions or bug reports. Issues are the one channel. Fixes land in the latest release only. A
+security report gets a first answer within 14 days. If upkeep stops, the repository will be
+archived and the PyPI project marked as such, rather than left silent.
+
+## Versioning
+
+renderdiff follows [Semantic Versioning](https://semver.org/). Before 1.0, a release that changes
+the contract is a minor release (0.2, 0.3), and [CHANGELOG.md](https://github.com/polydoc-tech/renderdiff/blob/main/CHANGELOG.md) says what changed.
+The contract is the command line: its commands, options and exit codes, the class and layer
+names, the data keys of the findings, and the file formats in [Formats](#formats) with their
+versions. A bump of a normaliser's number is a change of the contract. The Python modules are not
+an API, and any release may change them.
+
+Supported Python versions follow [SPEC 0](https://scientific-python.org/specs/spec-0000/): a
+release may drop a Python version 3 years after it came out.
+
+## Security
+
+Report a vulnerability privately, as [SECURITY.md](https://github.com/polydoc-tech/renderdiff/blob/main/SECURITY.md) says. It also says what counts as
+one. [Using it safely](#using-it-safely) gives the safe way to run renderdiff on documents you do
+not trust.
+
+## Licence
+
+[MIT](https://github.com/polydoc-tech/renderdiff/blob/main/LICENSE).
