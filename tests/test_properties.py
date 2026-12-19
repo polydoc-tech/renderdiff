@@ -12,7 +12,7 @@ from helpers import FIXTURES
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from renderdiff import image, pdf
+from renderdiff import image, pdf, pdfread
 
 # A dependency bump that changes these fails here on purpose, because each accepted.json entry
 # in use would stop matching. If the new hash is right, bump the normaliser's number in
@@ -83,7 +83,7 @@ def variant(
 
 
 def hash_of(path: pathlib.Path) -> str:
-    return pdf.normalised_hash(path, "", drop_tool=False)
+    return pdfread.normalised_hash(path, "", drop_tool=False)
 
 
 @settings(max_examples=100, deadline=None)

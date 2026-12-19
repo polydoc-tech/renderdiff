@@ -1,13 +1,14 @@
 """Each pair must come back as exactly its class. The fixtures are real Chrome renders
 (tests/fixtures/provenance.json); the edits below change one thing each with pikepdf."""
 
+import itertools
 import re
 
 import pikepdf
 import pytest
 from helpers import FIXTURES, POPPLER, compare, messages, with_nested_xmp_tool
 
-from renderdiff import output, pdf
+from renderdiff import output, pdf, pdfread
 from renderdiff.model import DocResult
 from renderdiff.poppler import Poppler
 
@@ -100,6 +101,20 @@ def test_two_renders_of_the_same_html_are_identical():
     # Two browser launches, so the files differ in their dates and IDs.
     assert (FIXTURES / "doc.pdf").read_bytes() != (FIXTURES / "doc-again.pdf").read_bytes()
     res = compare(FIXTURES / "doc.pdf", FIXTURES / "doc-again.pdf")
+    assert res.classes == ["identical"]
+    assert is_pdf_output(res.output)
+
+
+def test_two_runs_of_a_second_producer_are_identical():
+    # Ghostscript's pdfwrite: two runs differ in their dates, XMP dates, XMP document ID and
+    # trailer /ID, which the normaliser removes. WeasyPrint 70.0 writes the same bytes twice,
+    # so it would test nothing here (checked 2026-12-19).
+    base, head = FIXTURES / "doc-gs.pdf", FIXTURES / "doc-gs-again.pdf"
+    for path in (base, head):
+        with pikepdf.open(path) as p:
+            assert str(p.docinfo.Producer).startswith("GPL Ghostscript")
+    assert base.read_bytes() != head.read_bytes()
+    res = compare(base, head)
     assert res.classes == ["identical"]
     assert is_pdf_output(res.output)
 
@@ -262,7 +277,7 @@ def test_a_changed_link_target_is_structure(edited):
 
 def test_a_named_destination_resolves_to_its_page():
     with pikepdf.open(FIXTURES / "doc.pdf") as p:
-        assert "page 1 link to page 1" in pdf.links(p, pdf.page_numbers(p))
+        assert "page 1 link to page 1" in pdfread.links(p, pdfread.page_numbers(p))
 
 
 def test_named_destinations_resolve_whatever_their_key_bytes():
@@ -288,8 +303,8 @@ def test_named_destinations_resolve_whatever_their_key_bytes():
             )
         )
     )
-    pages = pdf.page_numbers(p)
-    assert {k: pdf.describe_dest(p, pikepdf.String(k), pages) for k in keys} == {
+    pages = pdfread.page_numbers(p)
+    assert {k: pdfread.describe_dest(p, pikepdf.String(k), pages) for k in keys} == {
         k: f"page {n}" for k, n in page_of.items()
     }
 
@@ -355,7 +370,7 @@ def test_a_header_reference_to_another_element_changes_the_hash(edited):
         first_struct_element(p, "/TD").A[0].Headers = pikepdf.Array([pikepdf.String(second_th)])
 
     head = edited("doc.pdf", fn)
-    assert pdf.normalised_hash(FIXTURES / "doc.pdf", "", False) != pdf.normalised_hash(
+    assert pdfread.normalised_hash(FIXTURES / "doc.pdf", "", False) != pdfread.normalised_hash(
         head, "", False
     )
 
@@ -600,6 +615,33 @@ def test_repeated_words_pair_in_order():
     pdf.compare_words(res, [page], [[*page[:1], ("b", 2.0, 0.0, 3.0, 1.0), *page[1:]]])
     assert res.classes == ["content"]
     assert 'added "b"' in messages(res, "content")
+
+
+def test_words_pushed_across_running_footers_and_headers_are_on_another_page():
+    """A word inserted on page 1 pushes the last word of each page onto the next, past the
+    footer and the header that every page repeats. Matching the footer and header in place
+    would make each such word removed and added; it is the same word, on another page."""
+    footer, header = ["Example", "Ltd", "1", "Main", "Street"], ["Annual", "report", "draft"]
+    pages = [[f"p{n}w{k}" for k in range(30)] for n in range(3)]
+    # Each word keeps its box, so only its page can change.
+    boxes = {w: float(n) for n, w in enumerate([*footer, *header, *itertools.chain(*pages), "new"])}
+
+    def page(*words):
+        return [(w, boxes[w], 0.0, boxes[w] + 1, 1.0) for w in [*header, *words, *footer]]
+
+    base = [page(*words) for words in pages]
+    head = [
+        page("new", *pages[0][:-1]),
+        page(pages[0][-1], *pages[1][:-1]),
+        page(pages[1][-1], *pages[2]),
+    ]
+    res = DocResult("doc", "pdf")
+    pdf.compare_words(res, base, head)
+    assert 'page 1: added "new"' in messages(res, "content")
+    assert messages(res, "layout") == (
+        'page breaks moved, 2 words on another page: "p0w29" from page 1 to page 2; '
+        '"p1w29" from page 2 to page 3'
+    )
 
 
 # Negative and missing tests from the audit of 2026-12-19.

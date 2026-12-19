@@ -5,6 +5,8 @@
   "doc-moved.pdf": {"src": "doc.html", "pdf": "doc", "css": "#totals { margin-top: 17.5pt; }"},
   "doc-rect.pdf": {"src": "doc.html", "pdf": "doc", "css": "body::after { content: ''; position: absolute; left: 500px; top: 4px; width: 2px; height: 2px; background: #000; }"},
   "doc-font.pdf": {"src": "doc.html", "pdf": "doc", "css": "#status { font-family: 'Liberation Mono', monospace; }"},
+  "doc-gs.pdf": {"ghostscript": "doc.pdf"},
+  "doc-gs-again.pdf": {"ghostscript": "doc.pdf", "launch": "second"},
   "pages.pdf": {"src": "pages.html", "pdf": "pages"},
   "pages-shift.pdf": {"src": "pages.html", "pdf": "pages", "css": "#first { margin-top: 60pt; }"},
   "card.png": {"src": "card.html", "screenshot": {"type": "png", "viewport": {"width": 400, "height": 200}}},
