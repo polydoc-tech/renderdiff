@@ -3,7 +3,7 @@
 ## Scope
 
 In scope: comparing two renders of the same documents (PDF, PNG, JPEG, WebP) and classifying
-each difference; accepting reviewed differences; JSON, Markdown and HTML output.
+each difference; accepting reviewed differences; JSON, Markdown, HTML and JUnit XML output.
 
 Out of scope: rendering documents; comparing two different documents for meaning; OCR; other
 formats such as SVG, DOCX or HTML; a GUI, a server or a hosted service; a published container
@@ -37,6 +37,14 @@ The PDFs and screenshots in `tests/fixtures/` are rendered from the HTML in
 Testing build and the fonts that the script pins; `tests/fixtures/provenance.json` records them.
 The tests check how the fixtures relate to each other, so after a re-render the whole suite must
 still pass unchanged.
+
+## File formats
+
+`results.json`, `accepted.json` and `summary.json` are contracts that other tools and scripts
+build on. A change to one of them changes its JSON Schema in `schemas/` in the same pull request,
+and the README section "Formats" with it. A change that removes or renames a key, or changes its
+meaning, needs a new format version. Any change to what a normaliser removes bumps its number in
+`src/renderdiff/output.py`.
 
 ## The pull request body
 

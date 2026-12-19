@@ -38,9 +38,11 @@ Issues = "https://github.com/polydoc-tech/renderdiff/issues"
 [dependency-groups]
 dev = [
   "coverage>=7.18",
+  "jsonschema>=4.26",
   "mypy>=2.4",
   "pytest>=9.2",
   "ruff>=0.17",
+  "types-jsonschema>=4.26",
 ]
 
 [tool.uv]
@@ -49,7 +51,7 @@ dev = [
 exclude-newer = "3 days"
 
 [tool.hatch.build.targets.sdist]
-include = ["/src", "/tests", "/CHANGELOG.md"]
+include = ["/src", "/tests", "/schemas", "/CHANGELOG.md"]
 
 [tool.ruff]
 line-length = 100
@@ -68,7 +70,16 @@ files = ["src", "tests", "scripts"]
 # tests/ has no __init__.py, so mypy names its modules without a "tests." prefix, and an
 # override takes no wildcard but a trailing ".*": each test module is listed by name.
 [[tool.mypy.overrides]]
-module = ["conftest", "helpers", "test_accept", "test_cli", "test_image", "test_main", "test_pdf"]
+module = [
+  "conftest",
+  "helpers",
+  "test_accept",
+  "test_cli",
+  "test_contracts",
+  "test_image",
+  "test_main",
+  "test_pdf",
+]
 disallow_untyped_defs = false
 disallow_incomplete_defs = false
 disallow_untyped_calls = false

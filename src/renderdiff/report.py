@@ -1,39 +1,120 @@
-"""Write summary.json, summary.md, report.html and accept-candidates.json."""
+"""Write summary.json, summary.md, report.html, junit.xml and accept-candidates.json."""
 
 import base64
 import collections
 import html
 import json
 import pathlib
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from importlib.metadata import version
 from typing import Any
 
-from . import accept
+import pikepdf
+
+from . import accept, image, output, pdf
 from .inputs import label
-from .model import BLOCK, ORDER, DocResult
+from .model import BLOCK, EXIT_DIFF, EXIT_PASS, FAIL_ON, ORDER, DocResult
 
-VERDICTS = {0: "no unaccepted diff", 1: "review needed", 2: "blocked"}
+SCHEMA = "renderdiff-summary/1"
+VERDICTS = {"pass": "no unaccepted diff", "review": "review needed", "block": "blocked"}
 
 
-def exit_code(results: list[DocResult]) -> int:
-    open_ = [r for r in results if r.needs_acceptance and not r.accepted]
-    if any(r.cls in BLOCK for r in open_):
-        return 2
-    return 1 if open_ else 0
+@dataclass
+class Run:
+    results: list[DocResult]
+    base: dict[str, str]
+    head: dict[str, str]
+    # From accept.apply: the entries no open diff uses.
+    stale: list[dict[str, Any]]
+    fail_on: str
+    today: str
+    critical_attachments: list[str] = field(default_factory=list)
+
+    @property
+    def verdict(self) -> str:
+        """pass, review or block: the worst tier among the open diffs, whatever --fail-on is."""
+        open_ = [r for r in self.results if r.open]
+        if any(r.cls in BLOCK for r in open_):
+            return "block"
+        return "review" if open_ else "pass"
+
+    def fails(self, r: DocResult) -> bool:
+        return r.open and r.cls in FAIL_ON[self.fail_on]
+
+    @property
+    def exit_code(self) -> int:
+        return EXIT_DIFF if any(self.fails(r) for r in self.results) else EXIT_PASS
+
+
+def tool() -> dict[str, Any]:
+    """The versions that decide the output keys and the findings, so a report says what made it."""
+    return {
+        "name": "renderdiff",
+        "version": version("renderdiff"),
+        "normalisers": {"pdf": output.PDF, "image": output.IMAGE},
+        "dependencies": {
+            "pikepdf": version("pikepdf"),
+            "qpdf": pikepdf.__libqpdf_version__,
+            "pillow": version("pillow"),
+            "numpy": version("numpy"),
+            "poppler": pdf.poppler_version(),
+        },
+    }
 
 
 def doc_json(r: DocResult) -> dict[str, Any]:
+    accepted = r.accepted
     return {
-        "doc": r.doc,
+        "id": r.doc,
         "kind": r.kind,
         "class": r.cls,
         "classes": r.classes,
-        "accepted": r.accepted is not None,
-        "acceptance_reason": (r.accepted or {}).get("reason"),
-        "findings": [{"class": f.cls, "message": f.message} for f in r.findings],
+        "open": r.open,
+        "output": r.output,
+        "accepted": None
+        if accepted is None
+        else {
+            "reason": accepted["reason"],
+            "date": accepted["date"],
+            "tags": accepted.get("tags", []),
+        },
+        "uncovered_classes": r.uncovered,
+        "findings": [
+            {
+                "class": f.cls,
+                "layer": f.layer,
+                "pages": f.pages,
+                "data": f.data,
+                "message": f.message,
+            }
+            for f in r.findings
+        ],
         "notes": r.notes,
-        "head_hash": r.head_hash,
         "base_pages": r.base_pages,
         "head_pages": r.head_pages,
+    }
+
+
+def summary_json(run: Run) -> dict[str, Any]:
+    counts = collections.Counter(r.cls for r in run.results)
+    return {
+        "schema": SCHEMA,
+        "tool": tool(),
+        "settings": {
+            "fail_on": run.fail_on,
+            "dpi": pdf.DPI,
+            "layout_tolerance_pt": pdf.LAYOUT_TOLERANCE_PT,
+            "lossy_channel_tolerance": image.LOSSY_CHANNEL_TOLERANCE,
+            "critical_attachments": sorted(run.critical_attachments),
+        },
+        "verdict": run.verdict,
+        "exit_code": run.exit_code,
+        "base": run.base,
+        "head": run.head,
+        "counts": {c: counts[c] for c in ORDER},
+        "docs": [doc_json(r) for r in run.results],
+        "stale": run.stale,
     }
 
 
@@ -46,28 +127,29 @@ def side_label(meta: dict[str, str]) -> str:
     return label(meta) or "unknown"
 
 
-def summary_md(
-    results: list[DocResult],
-    code: int,
-    base: dict[str, str],
-    head: dict[str, str],
-    stale: list[dict[str, Any]],
-) -> str:
+def uncovered_note(r: DocResult) -> str:
+    if not r.uncovered:
+        return ""
+    return f" (an accepted.json entry for this output lacks {', '.join(r.uncovered)})"
+
+
+def summary_md(run: Run) -> str:
+    results = run.results
     counts = collections.Counter(r.cls for r in results)
     lines = [
-        f"## Render diff: {VERDICTS[code]}",
+        f"## Render diff: {VERDICTS[run.verdict]}",
         "",
-        f"Base: {side_label(base)}. Head: {side_label(head)}.",
+        f"Base: {side_label(run.base)}. Head: {side_label(run.head)}.",
         "",
         "| Class | Documents |",
         "|---|---|",
     ]
     lines += [f"| {c} | {counts[c]} |" for c in ORDER if counts[c]]
-    open_ = [r for r in results if r.needs_acceptance and not r.accepted]
+    open_ = [r for r in results if r.open]
     done = [(r, r.accepted) for r in results if r.accepted is not None]
     if open_:
         lines += ["", f"### Needs a decision ({len(open_)})", ""]
-        lines += [f"- `{r.doc}` **{r.cls}**: {first(r)}" for r in open_]
+        lines += [f"- `{r.doc}` **{r.cls}**: {first(r)}{uncovered_note(r)}" for r in open_]
     if done:
         lines += ["", f"### Accepted ({len(done)})", ""]
         lines += [
@@ -78,11 +160,18 @@ def summary_md(
     noted = [r for r in results if r.notes]
     if noted:
         lines += ["", "### Notes", ""] + [f"- `{r.doc}`: {'; '.join(r.notes)}" for r in noted]
-    if stale:
+    if run.stale:
         lines += [
             "",
-            f"{len(stale)} accepted.json entries match no current diff and can be removed.",
+            f"{len(run.stale)} accepted.json entries match no current diff and can be removed.",
         ]
+        old = sum(s["cause"] == "normaliser" for s in run.stale)
+        if old:
+            lines.append(
+                f"{old} of them were made with a normaliser this version does not use "
+                f"({output.PDF}, {output.IMAGE}): a document they accepted needs a new entry "
+                "if its diff still stands."
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -119,13 +208,11 @@ def badge(r: DocResult) -> str:
     return f'<span class="cls {kind}">{r.cls}{" (accepted)" if r.accepted else ""}</span>'
 
 
-def report_html(
-    results: list[DocResult], code: int, base: dict[str, str], head: dict[str, str]
-) -> str:
+def report_html(run: Run) -> str:
     e = html.escape
     rows: list[str] = []
     details: list[str] = []
-    for r in results:
+    for r in run.results:
         pages = f"{r.base_pages} -> {r.head_pages}" if r.base_pages is not None else ""
         rows.append(
             f'<tr><td><a href="#d{len(rows)}">{e(r.doc)}</a></td><td>{badge(r)}</td>'
@@ -137,6 +224,8 @@ def report_html(
         body += [f'<p class="muted">Note: {e(n)}</p>' for n in r.notes]
         if r.accepted:
             body.append(f"<p>Accepted on {e(r.accepted['date'])}: {e(r.accepted['reason'])}</p>")
+        if r.uncovered:
+            body.append(f"<p>{e(uncovered_note(r).strip(' ()'))}.</p>")
         if r.text_diff:
             body.append(f"<pre>{e(r.text_diff)}</pre>")
         for v in r.visuals:
@@ -144,49 +233,79 @@ def report_html(
                 f'<h4>{e(v.label)}</h4><div class="pages">{img(v.base_png, "base")}'
                 f"{img(v.head_png, 'head')}{img(v.overlay_png, 'changed pixels in red')}</div>"
             )
-        body.append(f'<p class="muted">Head hash {e(str(r.head_hash))}</p>')
+        body.append(f'<p class="muted">Head output {e(str(r.output))}</p>')
         details.append(
             f'<details id="d{len(rows) - 1}"><summary>{e(r.doc)} {badge(r)}</summary>{"".join(body)}</details>'
         )
     return (
         f'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Render diff</title>'
-        f"<style>{CSS}</style></head><body><h1>Render diff: {VERDICTS[code]}</h1>"
-        f"<p>Base: {e(side_label(base))}<br>Head: {e(side_label(head))}</p>"
+        f"<style>{CSS}</style></head><body><h1>Render diff: {VERDICTS[run.verdict]}</h1>"
+        f"<p>Base: {e(side_label(run.base))}<br>Head: {e(side_label(run.head))}</p>"
         f"<table><tr><th>Document</th><th>Class</th><th>All classes</th><th>Pages</th></tr>{''.join(rows)}</table>"
         f"{''.join(details)}</body></html>"
     )
 
 
-def write(
-    out: pathlib.Path,
-    results: list[DocResult],
-    code: int,
-    base: dict[str, str],
-    head: dict[str, str],
-    stale: list[dict[str, Any]],
-    today: str,
-) -> None:
-    out.mkdir(parents=True, exist_ok=True)
-    summary = {
-        "exit_code": code,
-        "verdict": VERDICTS[code],
-        "base": base,
-        "head": head,
-        "counts": dict(collections.Counter(r.cls for r in results)),
-        "docs": [doc_json(r) for r in results],
-        "stale_acceptances": [
-            {"doc": s["doc"], "hash": s["hash"], "reason": s["reason"]} for s in stale
-        ],
+def xml_text(text: str) -> str:
+    """XML 1.0 has no form for most control characters, and PDF text can hold them."""
+
+    def allowed(c: str) -> bool:
+        n = ord(c)
+        return c in "\t\n\r" or 0x20 <= n <= 0xD7FF or 0xE000 <= n <= 0xFFFD or n >= 0x10000
+
+    return "".join(c if allowed(c) else chr(0xFFFD) for c in text)
+
+
+def findings_text(r: DocResult) -> str:
+    return xml_text("\n".join(f"{f.cls} ({f.layer}): {f.message}" for f in r.findings))
+
+
+def junit_xml(run: Run) -> bytes:
+    """One test case per document. A document fails when --fail-on counts it: an error class
+    as <error>, any other class as <failure>. Accepted and identical documents pass."""
+    failing = [r for r in run.results if run.fails(r)]
+    errors = sum(r.cls == "error" for r in failing)
+    counts = {
+        "tests": str(len(run.results)),
+        "failures": str(len(failing) - errors),
+        "errors": str(errors),
+        "skipped": "0",
     }
-    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    (out / "summary.md").write_text(summary_md(results, code, base, head, stale), encoding="utf-8")
-    (out / "report.html").write_text(report_html(results, code, base, head), encoding="utf-8")
-    candidates = [
-        accept.candidate(r, base, head, today)
-        for r in results
-        if r.needs_acceptance and not r.accepted
-    ]
-    (out / "accept-candidates.json").write_text(
-        json.dumps({"version": accept.VERSION, "entries": candidates}, indent=2) + "\n",
-        encoding="utf-8",
+    suites = ET.Element("testsuites", {"name": "renderdiff", **counts})
+    suite = ET.SubElement(suites, "testsuite", {"name": "renderdiff", **counts})
+    props = ET.SubElement(suite, "properties")
+    for name, value in (("verdict", run.verdict), ("fail_on", run.fail_on)):
+        ET.SubElement(props, "property", {"name": name, "value": value})
+    for r in run.results:
+        case = ET.SubElement(
+            suite, "testcase", {"classname": "renderdiff", "name": xml_text(r.doc)}
+        )
+        props = ET.SubElement(case, "properties")
+        values = [("class", r.cls), ("output", str(r.output))]
+        if r.accepted:
+            values += [("reason", r.accepted["reason"]), ("date", r.accepted["date"])]
+        for name, value in values:
+            ET.SubElement(props, "property", {"name": name, "value": xml_text(value)})
+        if run.fails(r):
+            tag = "error" if r.cls == "error" else "failure"
+            ET.SubElement(
+                case, tag, {"type": r.cls, "message": xml_text(first(r))}
+            ).text = findings_text(r)
+        elif r.findings:
+            ET.SubElement(case, "system-out").text = findings_text(r)
+    xml: bytes = ET.tostring(suites, encoding="utf-8", xml_declaration=True)
+    return xml + b"\n"
+
+
+def write(out: pathlib.Path, run: Run) -> None:
+    out.mkdir(parents=True, exist_ok=True)
+    # ASCII with escapes: findings quote PDF text, and the file is for programs.
+    summary = json.dumps(summary_json(run), indent=2) + "\n"
+    (out / "summary.json").write_text(summary, encoding="utf-8")
+    (out / "summary.md").write_text(summary_md(run), encoding="utf-8")
+    (out / "report.html").write_text(report_html(run), encoding="utf-8")
+    (out / "junit.xml").write_bytes(junit_xml(run))
+    accept.write(
+        out / accept.CANDIDATES,
+        [accept.candidate(r, run.base, run.head, run.today) for r in run.results if r.open],
     )

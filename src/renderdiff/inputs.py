@@ -3,6 +3,7 @@
 results.json, written by whatever produced the side, is optional:
 
     {
+      "version": 1,                     # optional; no other version exists
       "meta": {"<label>": "<value>"},   # free-form, such as {"renderer": "chrome 159.0"}
       "docs": {
         "<doc id>": {
@@ -11,25 +12,25 @@ results.json, written by whatever produced the side, is optional:
                                     # anything else (a number or a string) is a failure
           "seconds": 1.25,
           "password": "...",        # opens an encrypted PDF output
-          "checks": {"<name>": {"passed": true, "rules": ["<rule id>"]}}
+          "checks": {"<name>": {"passed": true, "rules": ["<failing rule id>"]}}
         }
       }
     }
 
 Without it, every .pdf, .png, .jpg, .jpeg and .webp file under the directory is a document,
-and its id is its relative path.
+and its id is its relative path. schemas/results-1.json is the same contract as a JSON Schema.
 """
 
 import json
 import pathlib
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeGuard
 
 from .model import HarnessError
 
 KINDS = {".pdf": "pdf", ".png": "image", ".jpg": "image", ".jpeg": "image", ".webp": "image"}
+VERSION = 1
 DOC_KEYS = {"file", "status", "seconds", "password", "checks"}
-CHECK_KEYS = {"passed", "rules"}
 
 
 @dataclass
@@ -58,31 +59,50 @@ def label(meta: dict[str, str]) -> str:
     return ", ".join(f"{k} {v}" for k, v in meta.items())
 
 
+def lone_surrogate(data: object) -> bool:
+    """Whether a string in data holds half of a UTF-16 pair: what Python makes of a file name
+    that is not UTF-8, or of such an escape in JSON. No report can write it as UTF-8."""
+    if isinstance(data, str):
+        return any(0xD800 <= ord(c) <= 0xDFFF for c in data)
+    if isinstance(data, dict):
+        return any(lone_surrogate(k) or lone_surrogate(v) for k, v in data.items())
+    if isinstance(data, list):
+        return any(lone_surrogate(v) for v in data)
+    return False
+
+
+def doc_id(path: pathlib.Path, root: pathlib.Path) -> str:
+    name = path.relative_to(root).as_posix()
+    if lone_surrogate(name):
+        raise HarnessError(f"{path!r}: a file name that is not UTF-8 cannot be a document id")
+    return name
+
+
 def load(path: pathlib.Path) -> Side:
     if path.is_file():
-        return Side({}, {path.name: Entry(path.name, path)})
+        return Side({}, {doc_id(path, path.parent): Entry(path.name, path)})
     if not path.is_dir():
         raise HarnessError(f"{path} is neither a file nor a directory")
     results = path / "results.json"
     if not results.exists():
         files = sorted(p for p in path.rglob("*") if p.is_file() and p.suffix.lower() in KINDS)
-        return Side(
-            {},
-            {
-                p.relative_to(path).as_posix(): Entry(p.relative_to(path).as_posix(), p)
-                for p in files
-            },
-        )
+        return Side({}, {doc_id(p, path): Entry(doc_id(p, path), p) for p in files})
     try:
         data = json.loads(results.read_text(encoding="utf-8"))
     except ValueError as e:
         raise HarnessError(f"{results} is not valid JSON: {e}") from e
+    if lone_surrogate(data):
+        raise HarnessError(f"{results} holds a string that is not valid Unicode text")
     if (
         not isinstance(data, dict)
-        or set(data) - {"meta", "docs"}
+        or set(data) - {"version", "meta", "docs"}
         or not isinstance(data.get("docs"), dict)
     ):
-        raise HarnessError(f'{results} needs a "docs" object and allows only "meta" besides it')
+        raise HarnessError(
+            f'{results} needs a "docs" object and allows only "version" and "meta" besides it'
+        )
+    if data.get("version", VERSION) != VERSION:
+        raise HarnessError(f'{results}: "version" must be {VERSION}')
     meta = data.get("meta", {})
     if not isinstance(meta, dict) or not all(isinstance(v, str) for v in meta.values()):
         raise HarnessError(f'{results}: "meta" must be an object of strings')
@@ -91,19 +111,54 @@ def load(path: pathlib.Path) -> Side:
 
 def entry(root: pathlib.Path, results: pathlib.Path, doc: str, spec: object) -> Entry:
     where = f"{results}: doc {doc!r}"
+    if not doc:
+        raise HarnessError(f"{results}: a doc id must not be empty")
     if not isinstance(spec, dict) or set(spec) - DOC_KEYS:
         raise HarnessError(f"{where} allows only {sorted(DOC_KEYS)}")
+    if problem := spec_problem(spec):
+        raise HarnessError(f"{where}: {problem}")
     file = None
     if "file" in spec:
         file = (root / spec["file"]).resolve()
         if not file.is_relative_to(root.resolve()):
             raise HarnessError(f"{where}: file {spec['file']!r} is outside {root}")
+        if file.is_dir():
+            raise HarnessError(f"{where}: file {spec['file']!r} is a directory")
     status = spec.get("status")
-    if status is not None and not isinstance(status, (int, str)):
-        raise HarnessError(f"{where}: status must be a number or a string")
+    # JSON Schema counts 200.0 as an integer, so it is the status 200 here too.
+    if isinstance(status, float):
+        status = int(status)
+    return Entry(
+        doc, file, status, spec.get("seconds"), spec.get("password"), spec.get("checks", {})
+    )
+
+
+def is_number(value: object) -> TypeGuard[int | float]:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def spec_problem(spec: dict[str, Any]) -> str | None:
+    if not isinstance(spec.get("file", "."), str) or not isinstance(spec.get("password", ""), str):
+        return "file and password must be strings"
+    if spec.get("file") == "":
+        return "file must not be empty"
+    status = spec.get("status")
+    whole = is_number(status) and float(status).is_integer()
+    if "status" in spec and not (isinstance(status, str) or whole):
+        return "status must be a whole number or a string"
+    seconds = spec.get("seconds")
+    if "seconds" in spec and not (is_number(seconds) and seconds >= 0):
+        return "seconds must be a number, 0 or more"
     checks = spec.get("checks", {})
-    if not isinstance(checks, dict) or not all(
-        isinstance(c, dict) and set(c) <= CHECK_KEYS for c in checks.values()
-    ):
-        raise HarnessError(f'{where}: each check allows only "passed" and "rules"')
-    return Entry(doc, file, status, spec.get("seconds"), spec.get("password"), checks)
+    if not isinstance(checks, dict):
+        return "checks must be an object"
+    for name, c in checks.items():
+        if (
+            not isinstance(c, dict)
+            or set(c) - {"passed", "rules"}
+            or not isinstance(c.get("passed"), bool)
+            or not isinstance(c.get("rules", []), list)
+            or not all(isinstance(r, str) for r in c.get("rules", []))
+        ):
+            return f'check {name!r} needs "passed" (true or false) and allows "rules" (strings)'
+    return None
