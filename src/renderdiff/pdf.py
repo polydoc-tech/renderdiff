@@ -494,9 +494,12 @@ def page_geometry(path: pathlib.Path, pop: Poppler, pages: int, max_pages: int) 
     and height of the MediaBox, which pdftoppm renders. pikepdf and poppler can count a
     damaged page tree differently, so the page cap applies to poppler's count too."""
     out = pop.run("pdfinfo", "-box", "-f", "1", "-l", str(max_pages), str(path), pages=pages)
-    count = re.search(r"^Pages:\s+(\d+)$", out, re.MULTILINE)
-    if count is None:
+    # pdfinfo prints the document's Info strings, line breaks and all, before its own
+    # "Pages:" line, so only what follows the last one is pdfinfo's.
+    counts = list(re.finditer(r"^Pages:\s+(\d+)$", out, re.MULTILINE))
+    if not counts:
         raise ToolFailed(f"pdfinfo printed no page count for {path.name}")
+    count, out = counts[-1], out[counts[-1].end() :]
     if int(count[1]) > max_pages:
         raise LimitExceeded(
             "pages",

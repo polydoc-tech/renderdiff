@@ -311,6 +311,16 @@ def test_a_page_size_with_an_exponent_keeps_its_page_number(tmp_path):
     assert finding.pages == [2] and finding.data["limit"] == "pixels"
 
 
+def test_info_strings_cannot_set_the_page_count_poppler_reads(edited):
+    def spoof(p):
+        p.docinfo["/Producer"] = pikepdf.String("x\nPages: 0\nPage    1 MediaBox: 0 0 1 1")
+
+    head = edited("doc-rect.pdf", spoof)
+    [page] = pdf.page_geometry(head, POPPLER, 1, 1)
+    assert page[1:] == pdf.page_geometry(FIXTURES / "doc.pdf", POPPLER, 1, 1)[0][1:]
+    assert "raster" in compare(FIXTURES / "doc.pdf", head).classes
+
+
 def test_the_page_cap_counts_the_pages_poppler_reads():
     with pytest.raises(LimitExceeded) as e:
         pdf.page_geometry(FIXTURES / "pages.pdf", POPPLER, 3, 2)
@@ -614,7 +624,7 @@ def test_the_summary_records_the_caps_and_the_programs(tmp_path):
 
 HOSTILE = (
     "`x` @octocat #1 [link](https://evil.example/a) ![img](https://evil.example/i.png) "
-    "<img src=x onerror=alert(1)> <script>alert(1)</script>\n::error::planted"
+    "<img src=x onerror=alert(1)> <script>alert(1)</script> ##[warning]planted\n::error::planted"
 )
 
 
@@ -675,6 +685,8 @@ def test_summary_md_renders_nothing_a_document_supplies(tmp_path, capsys):
     printed = capsys.readouterr().out
     for lines in (md.splitlines(), printed.splitlines()):
         assert not [line for line in lines if line.lstrip().startswith("::")]
+    # The legacy form counts anywhere in a line.
+    assert "##[" not in md + printed
 
 
 @given(st.text())
@@ -737,6 +749,22 @@ def test_stdout_is_utf8_whatever_the_locale(tmp_path):
     )
     assert result.returncode == 1, result.stderr
     assert result.stdout == (tmp_path / "out" / "summary.md").read_bytes()
+
+
+def test_accept_prints_no_workflow_command(tmp_path, capsys):
+    _, out = run(tmp_path, FIXTURES / "doc.pdf", FIXTURES / "doc-text.pdf")
+    path = out / "accept-candidates.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["entries"][0]["id"] = "::error::##[warning]x.pdf"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    capsys.readouterr()
+    code = main(
+        ["accept", str(out), "--id", "*", "--reason", "r", "--accepted", str(tmp_path / "a.json")]
+    )
+    printed = capsys.readouterr().out
+    assert code == 0 and "::error::##" in printed
+    assert not [line for line in printed.splitlines() if line.lstrip().startswith("::")]
+    assert "##[" not in printed
 
 
 def test_accept_refuses_a_candidate_id_with_a_bidi_character(tmp_path, capsys):

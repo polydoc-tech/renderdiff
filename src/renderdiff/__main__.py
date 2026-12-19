@@ -18,7 +18,7 @@ from . import accept, core, inputs, poppler, report, settings
 from .model import EXIT_PASS, EXIT_TROUBLE, FAIL_ON, HarnessError
 from .poppler import Poppler
 from .settings import Settings
-from .text import printable, traceback_text
+from .text import code, printable, traceback_text
 
 DEFAULT_OUT = pathlib.Path("renderdiff-out")
 DEFAULT_ACCEPTED = pathlib.Path("accepted.json")
@@ -197,7 +197,8 @@ def accept_command(a: argparse.Namespace) -> int:
     # Each entry in full, because OUT may come from somewhere else, such as a CI artifact.
     print(f"{a.accepted}: accepted {len(new)}, each with the reason given:")
     for e in new:
-        print(f"  {e['id']}: {', '.join(e['classes'])}; {e['output']}")
+        # In a code span, a line starts with a backtick, never with a workflow command.
+        print(f"  {code(e['id'])}: {', '.join(e['classes'])}; {e['output']}")
     return EXIT_PASS
 
 

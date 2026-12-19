@@ -38,8 +38,11 @@ NOT_XML = char_class(((0x00, 0x08), (0x0B, 0x0C), (0x0E, 0x1F), (0xD800, 0xDFFF)
 
 def printable(text: str) -> str:
     """text on one line, in the order it is stored: each UNSAFE character becomes a space when
-    it is whitespace, and U+FFFD otherwise."""
-    return UNSAFE.sub(lambda m: " " if m[0].isspace() else REPLACEMENT, text)
+    it is whitespace, and U+FFFD otherwise. The [ of ##[ becomes U+FFFD too: GitHub's runner
+    reads ##[ anywhere in a log line as a workflow command, in its legacy form (TryParse in
+    https://github.com/actions/runner/blob/main/src/Runner.Common/ActionCommand.cs)."""
+    text = UNSAFE.sub(lambda m: " " if m[0].isspace() else REPLACEMENT, text)
+    return text.replace("##[", "##" + REPLACEMENT)
 
 
 def code(text: str) -> str:

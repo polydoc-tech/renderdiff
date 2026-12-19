@@ -21,7 +21,7 @@ vulnerabilities when they happen with the default caps of the README's
 - a changed document reported as `identical`;
 - script that runs, or anything that loads, when `report.html` is opened;
 - text from a document or a file name that renders as Markdown in `summary.md`, or starts a new
-  line there or on the terminal;
+  line or a GitHub Actions workflow command there or on the terminal;
 - renderdiff reading a file outside the `BASE` and `HEAD` trees, or running a program other than
   the poppler programs it found by absolute path.
 

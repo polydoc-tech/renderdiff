@@ -240,7 +240,7 @@ def test_accept_writes_sorted_entries_with_the_reason_and_today(tmp_path, capsys
     # Each new entry is printed with its classes and output, in the order of the file.
     assert "accepted 2, each with the reason given:" in printed
     assert printed.splitlines()[-2:] == [
-        f"  {e['id']}: {', '.join(e['classes'])}; {e['output']}" for e in written
+        f"  `{e['id']}`: {', '.join(e['classes'])}; {e['output']}" for e in written
     ]
     assert [e["id"] for e in written] == ["a.pdf", "sub/b.pdf"]
     today = datetime.date.today().isoformat()
@@ -364,7 +364,7 @@ def test_a_second_accept_leaves_accepted_entries_alone(tmp_path, capsys):
     first = entries(tmp_path)
     assert run_accept(tmp_path, out, "--id", "*", "--reason", "about b only") == 0
     out = capsys.readouterr().out
-    assert "accepted 1, each" in out and out.splitlines()[-1].startswith("  sub/b.pdf: ")
+    assert "accepted 1, each" in out and out.splitlines()[-1].startswith("  `sub/b.pdf`: ")
     written = {e["id"]: e for e in entries(tmp_path)}
     assert written["a.pdf"] == first[0]
     assert written["sub/b.pdf"]["reason"] == "about b only"
