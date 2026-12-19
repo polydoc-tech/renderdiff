@@ -4,6 +4,11 @@ report.html holds. Each ends as an error finding on the layer limits, in bounded
 
 import difflib
 import io
+import os
+import pathlib
+import random
+import re
+import subprocess
 import sys
 import time
 import zlib
@@ -16,8 +21,8 @@ from hypothesis import given
 from hypothesis import strategies as st
 from PIL import Image
 
-from renderdiff import core, diff, inputs, output, pdf, pixels, poppler
-from renderdiff.model import DocResult, LimitExceeded
+from renderdiff import core, diff, inputs, output, pdf, pdfread, pixels, poppler
+from renderdiff.model import DocResult, HarnessError, LimitExceeded
 from renderdiff.poppler import Poppler
 from renderdiff.settings import Settings
 
@@ -97,6 +102,26 @@ def test_a_change_in_a_long_text_costs_steps_for_the_change_only():
     changed = [*words[:250_000], "new", *words[250_001:]]
     ops = diff.opcodes(words, changed, cap=10)
     assert [op[0] for op in ops] == ["equal", "replace", "equal"]
+
+
+def test_changes_spread_through_a_long_text_cost_steps_for_the_stretches_only():
+    # Words drawn by Zipf's law, as in prose: a few very common, many rare. The whole text
+    # in the matcher went over 1.4 billion steps for 100,000 words (measured 2026-12-19).
+    rng = random.Random(1)  # noqa: S311 - test data
+    vocabulary = [f"w{n}" for n in range(20_000)]
+    words = rng.choices(vocabulary, [1 / (n + 1) for n in range(len(vocabulary))], k=100_000)
+    changed = list(words)
+    for n in range(50, len(words), 100):
+        changed[n] = f"new{n}"
+    ops = diff.opcodes(words, changed, cap=10**6)
+    # A change next to a copy of the word it replaced can be split in two, as difflib does.
+    changes = [op[1] for op in ops if op[0] != "equal"]
+    assert {i // 100 for i in changes} == set(range(len(words) // 100))
+
+
+def test_an_element_that_occurs_once_is_not_an_anchor_when_out_of_order():
+    a, b = ["x", "a", "b", "c", "y"], ["x", "c", "a", "b", "y"]
+    assert diff.anchors(a, b, 1, 1) == [(1, 2), (2, 3)]
 
 
 def test_the_word_diff_over_its_cap_is_an_error_and_the_other_layers_still_compare(tmp_path):
@@ -296,15 +321,153 @@ def test_an_lzw_stream_counts_at_the_most_it_could_decode_to(edited, name):
     assert not limits(compare(FIXTURES / "doc.pdf", head, max_decoded_bytes=2_560_000))
 
 
+def lzw(prefix: bytes, byte: int, length: int, suffix: bytes) -> bytes:
+    """prefix, length copies of byte, then suffix, as PDF's LZWDecode reads them: the run in
+    codes one byte longer each, with a clear code before the table fills. 1 MB of the run is
+    about 750 bytes."""
+    codes = [(256, 9), *((c, 9) for c in prefix)]
+    width, left = 9, length
+    while left:
+        codes.append((256, width))
+        width, size, entries = 9, 1, 258
+        while left >= size and entries < 4093:
+            codes.append((byte if size == 1 else 256 + size, width))
+            left, size, entries = left - size, size + 1, entries + 1
+            if entries >= 1 << width and width < 12:
+                width += 1
+    codes += [(256, width), *((c, 9) for c in suffix), (257, 9)]
+    out, bits, held = bytearray(), 0, 0
+    for code, w in codes:
+        bits, held = (bits << w) | code, held + w
+        while held >= 8:
+            held -= 8
+            out.append((bits >> held) & 0xFF)
+        bits &= (1 << held) - 1
+    return bytes(out + (bytes([(bits << (8 - held)) & 0xFF]) if held else b""))
+
+
+def lzw_pdf(path, where, size):
+    """A one-page PDF whose object stream ("object") or cross-reference stream ("xref") is LZW
+    data that decodes to more than size bytes. Object 6 lies in the object stream, object 4."""
+    entries = 7
+    objstm = lzw(b"6 0 ", 0x20, size, b"null") if where == "object" else b"6 0 null"
+    filters = b"/Filter /LZWDecode " if where == "object" else b""
+    objects = {
+        1: b"<< /Type /Catalog /Pages 2 0 R >>",
+        2: b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        3: b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /X 6 0 R >>",
+        4: b"<< /Type /ObjStm /N 1 /First 4 %s/Length %d >>\nstream\n%s\nendstream"
+        % (filters, len(objstm), objstm),
+    }
+    out = bytearray(b"%PDF-1.7\n")
+    offsets = {}
+    for n, body in objects.items():
+        offsets[n] = len(out)
+        out += b"%d 0 obj\n%s\nendobj\n" % (n, body)
+    offsets[5] = len(out)
+    rows = [(0, 0, 65535), *((1, offsets[n], 0) for n in range(1, 6)), (2, 4, 0)]
+    table = b"".join(bytes([t]) + a.to_bytes(4, "big") + b.to_bytes(2, "big") for t, a, b in rows)
+    xref, xfilter = (table, b"")
+    if where == "xref":
+        xref, xfilter = lzw(table, 0, size, b""), b"/Filter /LZWDecode "
+    out += (
+        b"5 0 obj\n<< /Type /XRef /Size %d /W [1 4 2] /Root 1 0 R %s/Length %d >>\nstream\n"
+        % (entries, xfilter, len(xref))
+        + xref
+        + b"\nendstream\nendobj\nstartxref\n%d\n%%%%EOF\n" % offsets[5]
+    )
+    path.write_bytes(bytes(out))
+    return path
+
+
+def peak_memory():
+    """This process's peak resident memory in bytes since reset_peak_memory."""
+    status = pathlib.Path("/proc/self/status").read_text(encoding="ascii")
+    match = re.search(r"VmHWM:\s+(\d+) kB", status)
+    assert match
+    return int(match[1]) * 1024
+
+
+def reset_peak_memory():
+    pathlib.Path("/proc/self/clear_refs").write_text("5", encoding="ascii")
+
+
+@pytest.mark.skipif(not pdfread.ISOLATE, reason="the reader runs in a child on Linux only")
+@pytest.mark.parametrize("where", ["object", "xref"])
+def test_an_lzw_object_or_xref_stream_stops_at_the_cap_outside_renderdiffs_memory(
+    tmp_path, monkeypatch, where
+):
+    """qpdf decodes these before any check can read their filters, and cannot stop LZW."""
+    monkeypatch.setattr(pdfread, "CHILD_BYTES", 64 * 2**20)
+    head = lzw_pdf(tmp_path / "head.pdf", where, 512 * 2**20)
+    assert head.stat().st_size < 2**20
+    reset_peak_memory()
+    before = peak_memory()
+    res = compare(FIXTURES / "doc.pdf", head, max_decoded_bytes=16 * 2**20)
+    assert peak_memory() - before < 64 * 2**20
+    [finding] = limits(res)
+    assert (finding.data["limit"], finding.data["cap"]) == ("decoded_bytes", 16 * 2**20)
+    assert res.output == output.raw(head.read_bytes())
+
+
+@pytest.mark.skipif(not pdfread.ISOLATE, reason="the reader runs in a child on Linux only")
+def test_a_reader_that_dies_is_this_documents_error_and_the_next_read_works():
+    with pytest.raises(pdfread.ReaderFailed, match="was stopped by signal 6"):
+        pdfread.isolated(os.abort, cap=2**20)
+    look = pdfread.isolated(pdfread.first_look, FIXTURES / "doc.pdf", (), 2**30, cap=2**30)
+    assert look.pages == 1
+
+
+@pytest.mark.skipif(not pdfread.ISOLATE, reason="the reader runs in a child on Linux only")
+def test_a_reader_server_that_dies_is_trouble_and_the_next_read_starts_another():
+    pdfread.isolated(pdfread.first_look, FIXTURES / "doc.pdf", (), 2**30, cap=2**30)
+    server = pdfread.SERVER.process
+    assert server
+    server.kill()
+    server.wait()
+    with pytest.raises(HarnessError, match="the process that reads PDFs stopped"):
+        pdfread.isolated(pdfread.first_look, FIXTURES / "doc.pdf", (), 2**30, cap=2**30)
+    assert pdfread.isolated(pdfread.first_look, FIXTURES / "doc.pdf", (), 2**30, cap=2**30)
+
+
+@pytest.mark.skipif(not pdfread.ISOLATE, reason="the reader runs in a child on Linux only")
+def test_the_reader_imports_nothing_from_the_directory_renderdiff_runs_in(tmp_path, monkeypatch):
+    (tmp_path / "pikepdf.py").write_text("raise SystemExit(3)", encoding="ascii")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pdfread, "SERVER", pdfread.Server())
+    try:
+        look = pdfread.isolated(pdfread.first_look, FIXTURES / "doc.pdf", (), 2**30, cap=2**30)
+    finally:
+        pdfread.SERVER.stop()
+    assert look.pages == 1
+
+
+def test_the_reader_loads_no_numpy():
+    # The server forks a child for each read, and numpy starts threads that a fork leaves out.
+    code = "import sys, renderdiff.pdfread; print(sorted(m for m in sys.modules if 'numpy' in m))"
+    done = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, check=True, encoding="ascii"
+    )
+    assert done.stdout.strip() == "[]"
+
+
+def test_the_lzw_pdf_decodes_as_it_claims(tmp_path):
+    for where in ("object", "xref"):
+        with pikepdf.open(lzw_pdf(tmp_path / f"{where}.pdf", where, 10**6)) as p:
+            assert p.pages[0].obj.get("/X") is None
+            if where == "object":
+                assert len(p.get_object(4, 0).read_bytes()) == 10**6 + 8
+
+
 def test_a_stream_read_past_the_cap_raises_and_the_limits_come_back(edited):
     def bomb(p):
         p.Root.Bomb = flate_bomb(p, 8 * 2**20)
 
     before = pikepdf.settings.get_qpdf_limits()
     with pikepdf.open(edited("doc.pdf", bomb)) as p:
-        with pytest.raises(LimitExceeded) as e, pdf.decoding_limit(2**20):
-            pdf.decoded(p.Root.Bomb)
-        assert len(pdf.decoded(p.Root.Bomb)) == 8 * 2**20
+        with pytest.raises(LimitExceeded) as e, pdfread.decoding_limit(2**20):
+            pdfread.decoded(p.Root.Bomb)
+        assert len(pdfread.decoded(p.Root.Bomb)) == 8 * 2**20
     assert e.value.data == {"limit": "decoded_bytes", "cap": 2**20}
     assert pikepdf.settings.get_qpdf_limits() == before
 
@@ -318,7 +481,10 @@ def test_an_attachment_past_the_cap_is_an_error(edited, monkeypatch):
 
     head = edited("doc.pdf", attach)
     # The hash would stop first; this checks the reads that the structure layer makes.
-    monkeypatch.setattr(pdf, "normalised_hash", lambda path, pw, drop, cap: path.name + str(drop))
+    monkeypatch.setattr(pdfread, "ISOLATE", False)
+    monkeypatch.setattr(
+        pdfread, "normalised_hash", lambda path, pw, drop, cap: path.name + str(drop)
+    )
     [finding] = limits(compare(FIXTURES / "doc.pdf", head, max_decoded_bytes=2**20))
     assert finding.data["limit"] == "decoded_bytes"
 
@@ -338,10 +504,6 @@ def test_a_preview_has_at_most_preview_pixels_and_keeps_a_single_changed_pixel()
         assert (red == pixels.OVERLAY_RGBA).all(axis=2).sum() == 1
     with Image.open(io.BytesIO(pixels.preview(a))) as small:
         assert small.size == (1250, 1500)
-
-
-def test_a_page_small_enough_keeps_its_png(tmp_path):
-    assert pixels.preview_file(FIXTURES / "card.png", 10**8) == (FIXTURES / "card.png").read_bytes()
 
 
 def test_report_images_past_the_run_budget_become_a_note(monkeypatch):

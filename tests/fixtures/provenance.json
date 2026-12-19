@@ -1,6 +1,7 @@
 {
   "renderer": "chrome-headless-shell 159.0.8154.112",
   "renderer_url": "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/linux64/chrome-headless-shell-linux64.zip",
+  "second_producer": "Ghostscript 10.06.0, pdfwrite, for the entries with ghostscript",
   "fonts": "Liberation 2.1.5, SIL Open Font License 1.1",
   "fonts_url": "https://github.com/liberationfonts/liberation-fonts/files/7261482/liberation-fonts-ttf-2.1.5.tar.gz",
   "script": "scripts/render_fixtures.py",

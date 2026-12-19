@@ -11,7 +11,9 @@ An entry in fixtures.json names its HTML source in "src", and "pdf" (a layout be
 "screenshot" (format, JPEG quality and viewport). "replace" is an [old, new] edit of the HTML,
 "css" a style sheet added after the page's own. "launch": "second" renders the entry in a
 second browser launch, at least a second after the first, so it differs from its twin in its
-dates.
+dates. An entry with "ghostscript" instead names a fixture rendered by Chrome, which
+Ghostscript's pdfwrite, found on PATH, writes again: a second producer, with dates and IDs of
+its own. There, "launch": "second" runs Ghostscript at least a second after the first run.
 
 The fonts load from the cache through @font-face, so no font installed on the host can change
 a fixture. The tests check how the fixtures relate to each other, such as "the same HTML gives
@@ -26,6 +28,7 @@ import hashlib
 import json
 import os
 import select
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -261,16 +264,31 @@ def render(browser: Browser, spec: dict[str, Any], fonts: str, workdir: Path) ->
     return base64.b64decode(data)
 
 
+def launches(specs: dict[str, dict[str, Any]]) -> list[dict[str, dict[str, Any]]]:
+    """specs split into the first run and the "launch": "second" one."""
+    return [
+        {name: spec for name, spec in specs.items() if spec.get("launch") != "second"},
+        {name: spec for name, spec in specs.items() if spec.get("launch") == "second"},
+    ]
+
+
+def ghostscript() -> tuple[str, str]:
+    """The gs on PATH and its version."""
+    gs = shutil.which("gs")
+    if gs is None:
+        raise SystemExit("Ghostscript's gs is not on PATH; the ghostscript entries need it")
+    done = subprocess.run([gs, "--version"], capture_output=True, text=True, check=True)  # noqa: S603
+    return gs, done.stdout.strip()
+
+
 def main() -> None:
     specs: dict[str, dict[str, Any]] = json.loads(
         (FIXTURES / "src" / "fixtures.json").read_text(encoding="utf-8")
     )
     exe, fonts = chrome(), font_css()
-    launches = [
-        {name: spec for name, spec in specs.items() if spec.get("launch") != "second"},
-        {name: spec for name, spec in specs.items() if spec.get("launch") == "second"},
-    ]
-    for n, batch in enumerate(launches):
+    gs, gs_version = ghostscript()
+    rendered = {name: spec for name, spec in specs.items() if "ghostscript" not in spec}
+    for n, batch in enumerate(launches(rendered)):
         if n:
             time.sleep(SECOND_LAUNCH_DELAY_SECONDS)
         with tempfile.TemporaryDirectory() as tmp:
@@ -283,9 +301,18 @@ def main() -> None:
                     print(f"rendered {name}")
             finally:
                 browser.close()
+    for n, batch in enumerate(launches({k: v for k, v in specs.items() if k not in rendered})):
+        if n:
+            time.sleep(SECOND_LAUNCH_DELAY_SECONDS)
+        for name, spec in batch.items():
+            source, target = FIXTURES / spec["ghostscript"], FIXTURES / name
+            command = [gs, "-q", "-dSAFER", "-sDEVICE=pdfwrite", "-o", str(target), str(source)]
+            subprocess.run(command, check=True)  # noqa: S603
+            print(f"wrote {name} with Ghostscript")
     provenance = {
         "renderer": f"chrome-headless-shell {CHROME_VERSION}",
         "renderer_url": CHROME_URL,
+        "second_producer": f"Ghostscript {gs_version}, pdfwrite, for the entries with ghostscript",
         "fonts": f"Liberation {FONTS_VERSION}, SIL Open Font License 1.1",
         "fonts_url": FONTS_URL,
         "script": "scripts/render_fixtures.py",

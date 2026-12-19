@@ -22,7 +22,7 @@ from hypothesis import strategies as st
 from markdown_it import MarkdownIt
 from PIL import Image
 
-from renderdiff import core, inputs, output, pdf, poppler, report, text
+from renderdiff import core, inputs, output, pdf, pdfread, poppler, report, text
 from renderdiff.__main__ import main
 from renderdiff.model import MAX_MESSAGE_CHARS, DocResult, LimitExceeded
 from renderdiff.poppler import Poppler
@@ -55,7 +55,7 @@ def two_sides(tmp_path, base_files, head_files):
 
 
 def test_a_document_that_crashes_the_comparison_is_its_own_error(tmp_path, monkeypatch, capsys):
-    real = pdf.document_facts
+    real = pdfread.document_facts
 
     def facts(p):
         if len(p.pages) == 3:
@@ -63,7 +63,9 @@ def test_a_document_that_crashes_the_comparison_is_its_own_error(tmp_path, monke
             raise RuntimeError("planted\n::error::from the document")
         return real(p)
 
-    monkeypatch.setattr(pdf, "document_facts", facts)
+    # The fake runs in this process only.
+    monkeypatch.setattr(pdfread, "ISOLATE", False)
+    monkeypatch.setattr(pdfread, "document_facts", facts)
     base, head = two_sides(
         tmp_path,
         {"a.pdf": FIXTURES / "pages.pdf", "b.pdf": FIXTURES / "doc.pdf"},
@@ -389,13 +391,19 @@ def test_the_page_cap(edited):
     assert "error" not in compare(base, head, max_pages=3).classes
 
 
+def page_pair_bytes(fixture):
+    """The bytes the PPM files of the first page pair of fixture are estimated at."""
+    [first, *_] = pdf.page_geometry(FIXTURES / fixture, POPPLER, 3, 3)
+    return 2 * pdf.raster_pixels(first) * pdf.PPM_BYTES_PER_PIXEL
+
+
 def test_rasterising_goes_in_batches_and_keeps_page_numbers(edited, monkeypatch):
-    monkeypatch.setattr(pdf, "RASTER_BATCH_PAGES", 2)
+    monkeypatch.setattr(pdf, "RASTER_BATCH_BYTES", 2 * page_pair_bytes("pages.pdf"))
     on_disk = []
     real = pdf.rasterise
 
     def rasterise(path, outdir, prefix, pop, first, last):
-        on_disk.append(len(list(outdir.glob("*.png"))))
+        on_disk.append(len(list(outdir.glob("*.ppm"))))
         return real(path, outdir, prefix, pop, first, last)
 
     monkeypatch.setattr(pdf, "rasterise", rasterise)
@@ -414,6 +422,34 @@ def test_rasterising_goes_in_batches_and_keeps_page_numbers(edited, monkeypatch)
     assert finding.pages == [2, 3]
     # Two batches, pages 1 to 2 and page 3, and each started with the last one deleted.
     assert on_disk == [0, 2, 0, 1]
+
+
+def test_a_raster_batch_is_sized_by_the_pixels_of_its_pages(edited, monkeypatch):
+    budget = 3 * page_pair_bytes("pages.pdf")
+    monkeypatch.setattr(pdf, "RASTER_BATCH_BYTES", budget)
+    batches, on_disk = [], []
+    real = pdf.rasterise
+
+    def rasterise(path, outdir, prefix, pop, first, last):
+        found = real(path, outdir, prefix, pop, first, last)
+        if prefix == "head":
+            batches.append((first, last))
+            on_disk.append(sum(p.stat().st_size for p in outdir.glob("*.ppm")))
+        return found
+
+    monkeypatch.setattr(pdf, "rasterise", rasterise)
+
+    def large_last_page(p):
+        # Twice as wide and twice as high: four times the pixels of the other pages.
+        page = p.pages[2]
+        x0, y0, x1, y1 = (float(v) for v in page.MediaBox)
+        page.MediaBox = [x0, y0, x0 + 2 * (x1 - x0), y0 + 2 * (y1 - y0)]
+
+    res = compare(edited("pages.pdf", large_last_page), edited("pages-shift.pdf", large_last_page))
+    assert "raster" in res.classes
+    # Pages 1 and 2 fit the budget together; page 3 alone is larger than it.
+    assert batches == [(1, 2), (3, 3)]
+    assert on_disk[0] <= budget < on_disk[1]
 
 
 def test_a_poppler_call_that_runs_out_of_time_is_this_documents_error(tmp_path, monkeypatch):

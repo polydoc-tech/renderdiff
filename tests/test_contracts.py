@@ -15,7 +15,7 @@ import pikepdf
 import pytest
 from helpers import FIXTURES, compare, schema, summary, validate
 
-from renderdiff import accept, inputs, output, pdf, poppler, settings
+from renderdiff import accept, inputs, output, pdf, pdfread, poppler, settings
 from renderdiff.__main__ import main
 from renderdiff.model import LAYERS, ORDER, DocResult, HarnessError
 
@@ -218,7 +218,9 @@ def test_the_readme_gives_the_defaults_of_the_caps():
         "--max-decoded-bytes": str(settings.MAX_DECODED_BYTES),
     }
     assert f"at least {poppler.MIN_CALL_SECONDS:g} seconds a call" in section
-    assert f"rendered {pdf.RASTER_BATCH_PAGES} at a time" in section
+    assert f"batches of at most {pdf.RASTER_BATCH_BYTES} bytes" in section
+    words = " ".join(section.split())
+    assert f"twice the decoding cap and {pdfread.CHILD_BYTES} bytes more" in words
     assert f"at {pdf.DPI} dpi" in section
 
 

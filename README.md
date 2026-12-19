@@ -92,7 +92,10 @@ XMP dates (`dc:date` included) and IDs, the dates in an attached file's `/Params
 decrypted, and its encryption settings stay part of its hash. XMP that is not XML, or that has a
 `DOCTYPE` or an entity declaration, is compared by its bytes, dates included. Tag tree element IDs are renumbered
 in order of appearance, in the hash (`/ID`, the `/IDTree` and `/Headers`) and in the tag tree the
-structure layer compares. The normaliser is tuned on Chrome output; other producers are untested.
+structure layer compares. The normaliser was built on Chrome output, and a test checks it on a
+second producer: two runs of Ghostscript 10.06's pdfwrite on the same PDF differ in their dates,
+XMP dates, XMP document ID and trailer `/ID`, and compare identical. WeasyPrint 70.0 wrote the
+same bytes twice for the same HTML (checked 2026-12-19). Other producers are untested.
 
 The layout tolerance (0.5 pt) and the lossy tolerance (16 per channel) are provisional. They are
 `LAYOUT_TOLERANCE_PT` in [src/renderdiff/pdf.py](src/renderdiff/pdf.py) and
@@ -115,8 +118,9 @@ caps are on by default; raise one with its flag when a document of yours needs i
 | Bytes the streams of a PDF may decode to, one stream and all together | 1073741824 | `--max-decoded-bytes` |
 
 A pair of images at the pixel cap takes about 2.4 GB of memory. A page over the pixel cap is
-refused before poppler renders it. Pages are rendered 50 at a time, and each batch is deleted once
-compared.
+refused before poppler renders it. Pages are rendered in batches of at most 268435456 bytes of
+images, both sides together, and each batch is deleted once compared. A page pair larger than that
+is a batch of its own: at the pixel cap it takes 300 MB.
 
 A diff at the step cap takes about 40 seconds. Over the cap, the words or the tag tree are not
 compared, and the text diff in `report.html` says why it is missing.
@@ -124,9 +128,11 @@ compared, and the text diff in `report.html` says why it is missing.
 A PDF is decoded by qpdf, which stops a stream at the decoding cap, and the streams count together
 while the normalised PDF is hashed. qpdf cannot stop an LZW stream early, so before decoding, an
 LZW stream counts as the most its filters could make of it: 2,560 bytes for each byte it holds, for
-LZW alone. That check misses an LZW object stream or cross-reference stream: qpdf decodes those
-to find the objects they hold, before the check can see them. A finding's message is cut to 2,000
-characters.
+LZW alone. qpdf decodes an object stream or a cross-reference stream before that check can see
+it, so on Linux qpdf reads each PDF in a child process whose memory may grow by twice the decoding
+cap and 2147483648 bytes more. A PDF that needs more is an error on the decoding cap. On macOS
+and Windows, which cannot cap a process's memory this way, such a stream is decoded before it is
+counted. A finding's message is cut to 2,000 characters.
 
 renderdiff runs `pdfinfo`, `pdffonts`, `pdftotext` and `pdftoppm` by absolute path. It looks for
 them only in `--poppler-path` when given, and otherwise in the absolute directories on `PATH`. A
