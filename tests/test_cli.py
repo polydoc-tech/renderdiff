@@ -23,6 +23,6 @@ def test_version_matches_the_project_version() -> None:
 
 
 def test_an_unknown_option_is_a_usage_error() -> None:
-    result = run_cli("--no-such-option")
+    result = run_cli("base.pdf", "head.pdf", "--out", "out", "--no-such-option")
     assert result.returncode == 2
     assert "unrecognized arguments: --no-such-option" in result.stderr

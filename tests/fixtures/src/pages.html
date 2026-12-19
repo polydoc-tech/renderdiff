@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Maintenance log</title>
+<style>
+  body { font-family: "Liberation Serif", serif; font-size: 12pt; line-height: 1.5; }
+  p { margin: 0 0 10pt; }
+</style>
+</head>
+<body>
+<h1 id="first">Maintenance log</h1>
+<script>
+  // Deterministic filler: 60 numbered entries, enough for three A4 pages.
+  for (let i = 1; i <= 60; i++) {
+    const p = document.createElement('p')
+    p.textContent = 'Entry ' + i + ': the inspection of unit ' + (100 + i) +
+      ' found no fault, and the next check is due in week ' + ((i % 52) + 1) + '.'
+    document.body.appendChild(p)
+  }
+</script>
+</body>
+</html>

@@ -51,6 +51,8 @@ jobs:
         with:
           enable-cache: false
           python-version: ${{ matrix.python-version }}
+      - name: poppler's command-line tools, which the comparator runs
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
       # Not editable, so the tests run against the built wheel and catch a file it leaves out.
       - run: uv sync --locked --no-editable
       - name: Tests, with a warning for every text file opened without an encoding
@@ -59,7 +61,7 @@ jobs:
       - run: uv run --no-sync coverage report
 
   guard:
-    uses: polydoc-tech/.github/.github/workflows/guard.yml@109e3520d3e62122085e4a87e626e6f23185597f # main
+    uses: polydoc-tech/.github/.github/workflows/guard.yml@ca0f3f3d53580a64468ac6b43f6d50d1dbcb561a # main
     with:
       source-paths: src/
 
