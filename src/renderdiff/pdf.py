@@ -7,13 +7,13 @@ import math
 import pathlib
 import re
 import tempfile
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 from . import diff, output, pdfread, pixels
 from .model import DocResult, LimitExceeded, Visual
-from .poppler import Poppler, ToolFailed
-from .settings import MAX_DECODED_BYTES, MAX_DIFF_STEPS, Settings
+from .poppler import Poppler, ToolFailed, call_seconds
+from .settings import MAX_DECODED_BYTES, MAX_DIFF_STEPS, MAX_PAGES, Settings
 from .text import clip, xml_parser, xml_text
 
 DPI = 100
@@ -430,11 +430,17 @@ def compare_raster(
         )
 
 
-def output_of(path: pathlib.Path, passwords: list[str], cap: int = MAX_DECODED_BYTES) -> str:
-    """The output key of one PDF: normalised, or its raw bytes when it cannot be opened or
-    decodes to more than cap bytes."""
+def output_of(
+    path: pathlib.Path,
+    passwords: list[str],
+    cap: int = MAX_DECODED_BYTES,
+    timeout: Callable[[int], float] = call_seconds,
+    max_pages: int = MAX_PAGES,
+) -> str:
+    """The output key of one PDF: normalised, or its raw bytes when it cannot be opened, decodes
+    to more than cap bytes, or runs out of time."""
     try:
-        look = pdfread.isolated(pdfread.first_look, path, tuple(passwords), cap, cap=cap)
+        look = pdfread.first_look(path, tuple(passwords), cap, timeout, max_pages)
     except (pdfread.Unreadable, LimitExceeded):
         return output.raw(path.read_bytes())
     return output.digest(output.PDF, look.hash)
@@ -463,7 +469,9 @@ def compare_pdfs(
     errors: dict[str, pdfread.Unreadable | LimitExceeded] = {}
     for side, path in (("base", base), ("head", head)):
         try:
-            looks[side] = pdfread.isolated(pdfread.first_look, path, passwords, cap, cap=cap)
+            looks[side] = pdfread.first_look(
+                path, passwords, cap, settings.poppler.timeout, settings.max_pages
+            )
         except (pdfread.Unreadable, LimitExceeded) as e:
             errors[side] = e
     for side, error in errors.items():
@@ -503,7 +511,13 @@ def compare_pdfs(
         tmp = pathlib.Path(t)
         bd, hd = (
             pdfread.isolated(
-                pdfread.details, path, look.password, cap, tmp / f"{side}.pdf", cap=cap
+                pdfread.details,
+                path,
+                look.password,
+                cap,
+                tmp / f"{side}.pdf",
+                cap=cap,
+                seconds=settings.poppler.timeout(look.pages),
             )
             for side, path, look in (("base", base, blook), ("head", head, hlook))
         )

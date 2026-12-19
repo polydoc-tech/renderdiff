@@ -61,6 +61,11 @@ def locate(name: str, dirs: list[pathlib.Path]) -> pathlib.Path | None:
     return None
 
 
+def call_seconds(pages: int, page_timeout: float = PAGE_TIMEOUT) -> float:
+    """The seconds a call that reads pages pages may take."""
+    return max(MIN_CALL_SECONDS, page_timeout * pages)
+
+
 @dataclass(frozen=True)
 class Poppler:
     # Program name to its absolute path, None when it was not found.
@@ -98,7 +103,7 @@ class Poppler:
             raise error
 
     def timeout(self, pages: int) -> float:
-        return max(MIN_CALL_SECONDS, self.page_timeout * pages)
+        return call_seconds(pages, self.page_timeout)
 
     def run(self, program: str, *args: str, pages: int) -> str:
         """program's stdout. pages: how many pages the call reads, which sets its time limit."""

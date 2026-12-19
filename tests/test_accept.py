@@ -10,6 +10,7 @@ from helpers import FIXTURES, candidates, summary
 
 from renderdiff import accept
 from renderdiff.__main__ import main
+from renderdiff.model import DocResult
 
 REASON = "Chrome fixed the glyph advance; checked page 1 by eye"
 
@@ -125,6 +126,19 @@ def test_a_block_class_can_be_accepted_and_is_flagged(tmp_path):
     )
     assert code == 0
     assert "(block class accepted)" in md(out)
+
+
+def test_an_entry_for_a_document_with_an_error_is_not_stale():
+    """A read that ran out of time gives the raw bytes as output, not the normalised hash, so
+    the entry may still apply."""
+    entry = {"id": "a.pdf", "output": "pdf-2:sha256:" + "0" * 64, "classes": ["content"]}
+    entry["reason"] = REASON
+    failed = DocResult("a.pdf", "pdf", output="bytes:sha256:" + "1" * 64)
+    failed.add("error", "limits", "qpdf ran out of time")
+    assert accept.apply([failed], [entry]) == []
+    changed = DocResult("a.pdf", "pdf", output="pdf-2:sha256:" + "1" * 64)
+    changed.add("content", "words", "a word changed")
+    assert [s["id"] for s in accept.apply([changed], [entry])] == ["a.pdf"]
 
 
 def test_an_identical_document_ignores_its_entry_and_lists_it_stale(tmp_path):

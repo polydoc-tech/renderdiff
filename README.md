@@ -15,10 +15,6 @@ Chrome for Testing builds, and CI runs it on every pull request.
 
 ## Install
 
-> renderdiff has no release yet. Until it is on PyPI, run `pipx install .` or `uv tool install .`
-> in a checkout of this repository instead of the command below, or build the
-> [container](#run-it-in-a-container).
-
 ```sh
 pipx install renderdiff        # or: uv tool install renderdiff
 ```
@@ -225,7 +221,8 @@ normaliser removes bumps its number, and the changelog says so. An entry made un
 then matches nothing, and the summary names that as the cause. The hash also comes from pikepdf and
 qpdf for PDFs and from Pillow for images, so another version of those libraries can change it;
 `summary.json` records their versions. Entries that match no current diff are listed in the
-summary and can be removed. An entry whose output matches but whose classes do not cover the
+summary and can be removed, except that an entry for a document with an `error` is not listed: the
+run could not compare that document. An entry whose output matches but whose classes do not cover the
 document is not listed there: the document stays open, and the summary names the classes the entry
 lacks.
 
@@ -233,9 +230,8 @@ lacks.
 
 renderdiff compares, and your pipeline renders: a job renders base and head with the two
 renderer versions, then runs `renderdiff compare`. On GitHub Actions, the steps after the
-rendering can be as below. Until renderdiff is on PyPI, install it from a checkout instead (see
-[Install](#install)). Commit an `accepted.json` before the first run: with no entries, it reads
-`{"version": 2, "entries": []}`.
+rendering can be as below. Commit an `accepted.json` before the first run: with no entries, it
+reads `{"version": 2, "entries": []}`.
 
 ```yaml
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
@@ -301,7 +297,7 @@ flag when a document of yours needs it.
 |---|---|---|
 | Pixels of a screenshot, or of a PDF page at 100 dpi | 50000000 | `--max-pixels` |
 | Pages of a PDF | 10000 | `--max-pages` |
-| Time a poppler program may take per page it reads, with at least 60 seconds a call | 5 seconds | `--page-timeout` |
+| Time a poppler program, or qpdf on Linux, may take per page it reads, with at least 60 seconds a call | 5 seconds | `--page-timeout` |
 | Bytes a poppler program may print in one call | 268435456 | `--max-text-bytes` |
 | Memory a poppler program may use, in bytes of address space (Linux only) | 2147483648 | `--max-poppler-memory` |
 | Steps of a word, text or tag tree diff | 1000000000 | `--max-diff-steps` |
@@ -325,9 +321,11 @@ while the normalised PDF is hashed. qpdf cannot stop an LZW stream early, so bef
 LZW stream counts as the most its filters could make of it: 2,560 bytes for each byte it holds, for
 LZW alone. qpdf decodes an object stream or a cross-reference stream before that check can see
 it, so on Linux qpdf reads each PDF in a child process whose memory may grow by twice the decoding
-cap and 2147483648 bytes more. A PDF that needs more is an error on the decoding cap. On macOS
-and Windows, which cannot cap a process's memory this way, such a stream is decoded before it is
-counted. A finding's message is cut to 2,000 characters.
+cap and 2147483648 bytes more. A PDF that needs more is an error on the decoding cap. The child
+also has the time cap: opening the PDF and counting its pages may take as long as one page, and
+each read after that as long as all its pages. On macOS and Windows, which cannot cap a process's
+memory this way, qpdf reads in renderdiff's own process: such a stream is decoded before it is
+counted, and a read has no time cap. A finding's message is cut to 2,000 characters.
 
 renderdiff runs `pdfinfo`, `pdffonts`, `pdftotext` and `pdftoppm` by absolute path. It looks for
 them only in `--poppler-path` when given, and otherwise in the absolute directories on `PATH`. A
