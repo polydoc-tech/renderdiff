@@ -489,13 +489,39 @@ def document_facts(pdf: pikepdf.Pdf) -> dict[str, Any]:
     }
 
 
-def page_geometry(path: pathlib.Path, pop: Poppler, pages: int) -> list[Page]:
-    out = pop.run("pdfinfo", "-f", "1", "-l", str(pages), str(path), pages=pages)
-    sizes = re.findall(r"^Page\s+(\d+) size:\s*(([\d.]+) x ([\d.]+))", out, re.MULTILINE)
-    rots = dict(re.findall(r"^Page\s+(\d+) rot:\s*(\d+)", out, re.MULTILINE))
-    return [
-        (f"{size} pts, rotated {rots.get(n, '0')}", float(w), float(h)) for n, size, w, h in sizes
-    ]
+def page_geometry(path: pathlib.Path, pop: Poppler, pages: int, max_pages: int) -> list[Page]:
+    """Every page as poppler reads it: the size and rotation pdfinfo prints, and the width
+    and height of the MediaBox, which pdftoppm renders. pikepdf and poppler can count a
+    damaged page tree differently, so the page cap applies to poppler's count too."""
+    out = pop.run("pdfinfo", "-box", "-f", "1", "-l", str(max_pages), str(path), pages=pages)
+    count = re.search(r"^Pages:\s+(\d+)$", out, re.MULTILINE)
+    if count is None:
+        raise ToolFailed(f"pdfinfo printed no page count for {path.name}")
+    if int(count[1]) > max_pages:
+        raise LimitExceeded(
+            "pages",
+            max_pages,
+            f"{count[1]} pages as poppler reads them, over the page cap of {max_pages}, so the "
+            "pages were not compared",
+            value=int(count[1]),
+        )
+
+    def per_page(field: str, value: str) -> dict[int, tuple[str, ...]]:
+        found = re.findall(rf"^Page\s+(\d+) {field}:\s+{value}$", out, re.MULTILINE)
+        return {int(n): tuple(v) for n, *v in found}
+
+    # pdfinfo prints a size with %g, so a very large or small one has an exponent.
+    sizes = per_page("size", r"(\S+ x \S+) pts.*")
+    rots = per_page("rot", r"(\d+)")
+    boxes = per_page("MediaBox", r"(\S+)\s+(\S+)\s+(\S+)\s+(\S+)")
+    geometry = []
+    for n in range(1, int(count[1]) + 1):
+        if n not in sizes or n not in boxes:
+            raise ToolFailed(f"pdfinfo printed no size for page {n} of {path.name}")
+        x0, y0, x1, y1 = map(float, boxes[n])
+        rot = rots.get(n, ("0",))[0]
+        geometry.append((f"{sizes[n][0]} pts, rotated {rot}", abs(x1 - x0), abs(y1 - y0)))
+    return geometry
 
 
 def raster_pixels(page: Page) -> int:
@@ -856,7 +882,10 @@ def compare_layers(
             f"page count {bpages} -> {hpages}",
             data={"base": bpages, "head": hpages},
         )
-    bgeo, hgeo = page_geometry(base, pop, bpages), page_geometry(head, pop, hpages)
+    bgeo = page_geometry(base, pop, bpages, settings.max_pages)
+    hgeo = page_geometry(head, pop, hpages, settings.max_pages)
+    # From here on poppler reads the files, so its page counts size the timeouts.
+    bpages, hpages = len(bgeo), len(hgeo)
     # A page on one side only is a page count finding already.
     pairs = enumerate(zip(bgeo, hgeo, strict=False), start=1)
     geo = {n: f"page {n} {a[0]} -> {b[0]}" for n, (a, b) in pairs if a[0] != b[0]}

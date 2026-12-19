@@ -98,6 +98,15 @@ def compare_entry(doc: str, b: Entry | None, h: Entry | None, settings: Settings
     return res
 
 
+def input_error(e: Exception, *entries: Entry | None) -> HarnessError | None:
+    """An input file that cannot be read is trouble, as an unreadable results.json is: the
+    cause is the checkout or the runner, not the document."""
+    paths = {str(x.path) for x in entries if x is not None and x.path is not None}
+    if isinstance(e, OSError) and e.filename in paths:
+        return HarnessError(f"cannot read {e.filename}: {e.strerror}")
+    return None
+
+
 def failed(
     doc: str, b: Entry | None, h: Entry | None, settings: Settings, e: Exception
 ) -> DocResult:
@@ -113,7 +122,9 @@ def failed(
     settings = with_entry_passwords(settings, b, h)
     try:
         res.output = head_output(h, list(settings.passwords), settings.max_pixels)
-    except Exception:  # noqa: BLE001 - the head cannot be read as its kind either
+    except Exception as again:  # the head cannot be read as its kind either
+        if unreadable := input_error(again, h):
+            raise unreadable from again
         res.output = output.raw(h.path.read_bytes()) if h and h.path else output.MISSING
     return res
 
@@ -168,7 +179,9 @@ def compare_sides(base: Side, head: Side, settings: Settings) -> list[DocResult]
             results.append(compare_entry(d, b, h, settings))
         except HarnessError:
             raise
-        except Exception as e:  # noqa: BLE001 - one document's failure is its own error
+        except Exception as e:  # one document's failure is its own error
+            if unreadable := input_error(e, b, h):
+                raise unreadable from e
             print(f"renderdiff: {d}: {traceback_text(e)}", file=sys.stderr)
             results.append(failed(d, b, h, settings, e))
     return results

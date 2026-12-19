@@ -23,6 +23,7 @@ from PIL import Image
 
 from renderdiff import core, inputs, output, pdf, poppler, text
 from renderdiff.__main__ import main
+from renderdiff.model import LimitExceeded
 from renderdiff.poppler import Poppler
 from renderdiff.settings import Settings
 
@@ -256,7 +257,8 @@ def test_the_xml_parser_refuses_entities_and_a_doctype_where_none_belongs():
 # The caps
 
 
-def test_a_page_over_the_pixel_cap_is_never_rasterised(edited, monkeypatch):
+@pytest.mark.parametrize("cropped", [False, True])
+def test_a_page_over_the_pixel_cap_is_never_rasterised(edited, monkeypatch, cropped):
     calls = []
     real = pdf.rasterise
 
@@ -267,8 +269,11 @@ def test_a_page_over_the_pixel_cap_is_never_rasterised(edited, monkeypatch):
     monkeypatch.setattr(pdf, "rasterise", rasterise)
 
     def huge(p):
-        # 14,400 pt is legal, and 20,000 x 20,000 px at 100 dpi.
+        # 14,400 pt is legal, and 20,000 x 20,000 px at 100 dpi. pdfinfo prints the size of
+        # the CropBox, but pdftoppm renders the MediaBox.
         p.pages[0].MediaBox = [0, 0, 14400, 14400]
+        if cropped:
+            p.pages[0].CropBox = [0, 0, 595, 842]
 
     res = compare(edited("doc.pdf", huge), edited("doc-text.pdf", huge))
     [finding] = limits(res)
@@ -278,7 +283,7 @@ def test_a_page_over_the_pixel_cap_is_never_rasterised(edited, monkeypatch):
 
 
 def test_the_pixel_cap_counts_pages_at_the_raster_resolution(tmp_path):
-    [page] = pdf.page_geometry(FIXTURES / "doc.pdf", POPPLER, 1)
+    [page] = pdf.page_geometry(FIXTURES / "doc.pdf", POPPLER, 1, 1)
     estimate = pdf.raster_pixels(page)
     [png] = pdf.rasterise(FIXTURES / "doc.pdf", tmp_path, "p", POPPLER, 1, 1).values()
     with Image.open(png) as img:
@@ -288,6 +293,48 @@ def test_the_pixel_cap_counts_pages_at_the_raster_resolution(tmp_path):
     over = compare(FIXTURES / "doc.pdf", FIXTURES / "doc-rect.pdf", max_pixels=estimate - 1)
     assert at_cap.classes == ["raster"]
     assert over.classes == ["error"] and limits(over)[0].data["limit"] == "pixels"
+
+
+def test_a_page_size_with_an_exponent_keeps_its_page_number(tmp_path):
+    def with_huge_page(name):
+        with pikepdf.open(FIXTURES / name) as p:
+            p.add_blank_page()
+            p.pages[1].MediaBox = [0, 0, 2_000_000, 2_000_000]
+            p.save(tmp_path / name)
+        return tmp_path / name
+
+    base, head = with_huge_page("doc.pdf"), with_huge_page("doc-rect.pdf")
+    first, second = pdf.page_geometry(base, POPPLER, 2, 2)
+    assert first[0] == "595.92 x 841.92 pts, rotated 0"
+    assert second == ("2e+06 x 2e+06 pts, rotated 0", 2_000_000, 2_000_000)
+    [finding] = limits(compare(base, head))
+    assert finding.pages == [2] and finding.data["limit"] == "pixels"
+
+
+def test_the_page_cap_counts_the_pages_poppler_reads():
+    with pytest.raises(LimitExceeded) as e:
+        pdf.page_geometry(FIXTURES / "pages.pdf", POPPLER, 3, 2)
+    assert e.value.data == {"limit": "pages", "cap": 2, "value": 3}
+    assert len(pdf.page_geometry(FIXTURES / "pages.pdf", POPPLER, 3, 3)) == 3
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="mode 000 keeps no reader out"
+)
+@pytest.mark.parametrize("side", ["base", "head"])
+def test_an_unreadable_input_file_is_trouble(tmp_path, capsys, side):
+    for label in ("base", "head"):
+        (tmp_path / label).mkdir()
+        shutil.copy(FIXTURES / "doc.pdf", tmp_path / label / "a.pdf")
+    unreadable = tmp_path / side / "a.pdf"
+    unreadable.chmod(0)
+    try:
+        code, _ = run(tmp_path, tmp_path / "base", tmp_path / "head")
+    finally:
+        unreadable.chmod(0o644)
+    err = capsys.readouterr().err
+    assert code == 2 and f"cannot read {unreadable}: Permission denied" in err
+    assert "Traceback" not in err
 
 
 def test_the_page_cap(edited):
