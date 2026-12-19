@@ -35,7 +35,13 @@ DATES = st.datetimes(
 # qpdf cannot write a linearized QDF file.
 SAVES = st.fixed_dictionaries(
     {
-        "object_stream_mode": st.sampled_from(list(pikepdf.ObjectStreamMode)),
+        "object_stream_mode": st.sampled_from(
+            [
+                pikepdf.ObjectStreamMode.disable,
+                pikepdf.ObjectStreamMode.preserve,
+                pikepdf.ObjectStreamMode.generate,
+            ]
+        ),
         "linearize": st.booleans(),
         "compress_streams": st.booleans(),
         "qdf": st.booleans(),

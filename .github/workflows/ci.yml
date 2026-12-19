@@ -41,8 +41,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 3.13 is the requires-python floor, 3.15 the newest release.
-        python-version: ['3.13', '3.15']
+        # 3.13 is the requires-python floor, 3.15 the newest release. lowest-direct installs the
+        # lowest version each runtime and dev dependency in pyproject.toml allows, so it tests
+        # the declared floors; it runs on 3.13 because the oldest numpy has no newer wheel.
+        include:
+          - python-version: '3.13'
+            resolution: locked
+          - python-version: '3.15'
+            resolution: locked
+          - python-version: '3.13'
+            resolution: lowest-direct
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,11 +62,63 @@ jobs:
       - name: poppler's command-line tools, which the comparator runs
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
       # Not editable, so the tests run against the built wheel and catch a file it leaves out.
-      - run: uv sync --locked --no-editable
+      - if: ${{ matrix.resolution == 'locked' }}
+        run: uv sync --locked --no-editable
+      - if: ${{ matrix.resolution == 'lowest-direct' }}
+        run: uv sync --resolution lowest-direct --no-editable
       - name: Tests, with a warning for every text file opened without an encoding
         run: uv run --no-sync python -X warn_default_encoding -m coverage run -m pytest
       - run: uv run --no-sync coverage combine
       - run: uv run --no-sync coverage report
+
+  # The oldest poppler the README promises: Debian 12 ships 22.12.0. The image's Python version
+  # does not matter here, its Debian release does.
+  test-poppler-floor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: python:3.13-slim-bookworm@sha256:e7eb637a371cde6969075753238611dfda78dc9eeea4b5790708ebf4f1addee7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: poppler's command-line tools, which the comparator runs
+        run: apt-get update && apt-get install -y --no-install-recommends poppler-utils
+      - run: pdftoppm -v
+      - run: uv sync --locked --no-editable --python /usr/local/bin/python3
+      - name: Tests, with a warning for every text file opened without an encoding
+        run: uv run --no-sync python -X warn_default_encoding -m coverage run -m pytest
+      - run: uv run --no-sync coverage combine
+      - run: uv run --no-sync coverage report
+
+  # The Dockerfile the README documents, run as the README shows it. Two fixtures that differ
+  # only in their dates must come back identical (exit 0), and a changed text must fail (exit 1).
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --pull --tag renderdiff .
+      - name: The image compares under the README's hardened docker run
+        run: |
+          mkdir out
+          run() {
+            docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL \
+              --security-opt no-new-privileges --memory 4g --pids-limit 64 \
+              --user "$(id -u):$(id -g)" --volume "$PWD:/work" \
+              renderdiff "$@"
+          }
+          run --version
+          run compare tests/fixtures/doc.pdf tests/fixtures/doc-again.pdf --out out/same
+          status=0
+          run compare tests/fixtures/doc.pdf tests/fixtures/doc-text.pdf --out out/text || status=$?
+          test "$status" = 1
+          python3 -c 'import json, sys; s = json.load(open(sys.argv[1], encoding="utf-8")); assert s["verdict"] == "review", s["verdict"]' out/text/summary.json
 
   guard:
     uses: polydoc-tech/.github/.github/workflows/guard.yml@ca0f3f3d53580a64468ac6b43f6d50d1dbcb561a # main
@@ -69,12 +129,16 @@ jobs:
   # or dropping a leg needs no change there. It passes only when every job it needs passed.
   ci-ok:
     if: ${{ always() }}
-    needs: [lint, test]
+    needs: [lint, test, test-poppler-floor, docker]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Every lint and test job passed
+      - name: Every lint, test and docker job passed
         env:
           LINT: ${{ needs.lint.result }}
           TEST: ${{ needs.test.result }}
-        run: test "$LINT" = success && test "$TEST" = success
+          POPPLER_FLOOR: ${{ needs.test-poppler-floor.result }}
+          DOCKER: ${{ needs.docker.result }}
+        run: |
+          test "$LINT" = success && test "$TEST" = success \
+            && test "$POPPLER_FLOOR" = success && test "$DOCKER" = success
