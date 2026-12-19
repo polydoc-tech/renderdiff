@@ -5,18 +5,21 @@ import difflib
 import hashlib
 import io
 import json
+import math
 import pathlib
 import re
-import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pikepdf
 
 from . import output, pixels
-from .model import DocResult, HarnessError, Visual
+from .model import DocResult, LimitExceeded, Visual
+from .poppler import Poppler, ToolFailed
+from .settings import Settings
+from .text import Refused, parse_xml, xml_text
 
 # Part of every hash as well as of the visible output key, so a change to what
 # normalisation removes invalidates old accepted.json entries loudly instead of matching
@@ -63,6 +66,9 @@ CATALOG_KEYS = (
 # Element entries that pdfinfo -struct does not print.
 STRUCT_ATTRIBUTES = ("/Alt", "/ActualText", "/Lang", "/E", "/T")
 DPI = 100
+# pdftoppm renders this many pages per call, and their images are deleted once compared, so
+# a long document never has all its pages on disk at once.
+RASTER_BATCH_PAGES = 50
 # A word box that moved by more than this counts as layout. Provisional: set from
 # Chrome-to-Chrome comparisons only.
 LAYOUT_TOLERANCE_PT = 0.5
@@ -75,35 +81,8 @@ XHTML = "{http://www.w3.org/1999/xhtml}"
 Word = tuple[str, float, float, float, float]
 # Page object (number, generation) to page number.
 PageNumbers = dict[tuple[int, int], int]
-
-
-class ToolFailed(HarnessError):
-    """A poppler tool rejected one file. That is the file's error, not the run's."""
-
-
-def run(*cmd: str) -> str:
-    try:
-        # A poppler program and file paths, never a shell.
-        return subprocess.run(cmd, capture_output=True, check=True).stdout.decode(  # noqa: S603
-            "utf-8", "replace"
-        )
-    except FileNotFoundError as e:
-        raise HarnessError(f"{cmd[0]} is not installed") from e
-    except subprocess.CalledProcessError as e:
-        raise ToolFailed(
-            f"{' '.join(cmd[:2])} failed: {e.stderr.decode('utf-8', 'replace')[:300]}"
-        ) from e
-
-
-def poppler_version() -> str | None:
-    """The version pdfinfo reports, or None when poppler is not installed."""
-    try:
-        # A fixed program and flag, never a shell.
-        done = subprocess.run(["pdfinfo", "-v"], capture_output=True, check=False)  # noqa: S607
-    except FileNotFoundError:
-        return None
-    found = re.search(rb"pdfinfo version (\S+)", done.stderr + done.stdout)
-    return found[1].decode("ascii", "replace") if found else None
+# A page as pdfinfo gives it: "<width> x <height> pts, rotated <degrees>", width, height.
+Page = tuple[str, float, float]
 
 
 def open_pdf(path: pathlib.Path, passwords: list[str]) -> tuple[pikepdf.Pdf, str]:
@@ -130,28 +109,30 @@ def xmp_items(pdf: pikepdf.Pdf, drop: frozenset[str]) -> dict[str, list[str]]:
         return {}
     raw = pdf.Root.Metadata.read_bytes()
     try:
-        # expat 2.4.1 and later refuses entity amplification, and ElementTree fetches no
-        # external entity or DTD.
-        root = ET.fromstring(raw)  # noqa: S314
+        # XMP has no use for a DOCTYPE, and an entity declaration is how an entity expansion
+        # attack starts, so XMP with either compares by its bytes.
+        root = parse_xml(raw, doctype=False)
+    except Refused:
+        return {"(XMP with a DOCTYPE or an entity declaration)": [hashlib.sha256(raw).hexdigest()]}
     except ET.ParseError:
         return {"(XMP that is not XML)": [hashlib.sha256(raw).hexdigest()]}
     out: collections.defaultdict[str, list[str]] = collections.defaultdict(list)
-
-    def walk(el: ET.Element, path: list[str]) -> None:
+    # Depth first in document order, without recursion: XMP can nest deeper than Python's
+    # recursion limit.
+    stack: list[tuple[ET.Element, list[str]]] = [(root, [])]
+    while stack:
+        el, path = stack.pop()
         if el.tag in drop:
-            return
+            continue
         here = path if el.tag in XMP_WRAPPERS else [*path, short(el.tag)]
         for key, value in el.attrib.items():
             if key not in drop:
                 out[XMP_STEP.join([*here, "@" + short(key)])].append(value)
         children = list(el)
-        for child in children:
-            walk(child, here)
+        stack.extend((child, here) for child in reversed(children))
         text = (el.text or "").strip()
         if not children and text:
             out[XMP_STEP.join(here)].append(text)
-
-    walk(root, [])
     return dict(out)
 
 
@@ -446,21 +427,23 @@ def struct_attributes(pdf: pikepdf.Pdf) -> list[str]:
 
 
 def outline(pdf: pikepdf.Pdf, pages: PageNumbers) -> list[str]:
+    """Each item once, depth first in document order, without recursion: an outline can nest
+    deeper than Python's recursion limit."""
     out: list[str] = []
     seen: set[tuple[int, int]] = set()
-
-    def walk(node: pikepdf.Object | None, level: int) -> None:
-        while isinstance(node, pikepdf.Dictionary) and node.objgen not in seen:
-            seen.add(node.objgen)
-            out.append(
-                f"{'  ' * level}{node.get('/Title', '')} -> {describe_action(pdf, node, pages)}"
-            )
-            walk(node.get("/First"), level + 1)
-            node = node.get("/Next")
-
     root = pdf.Root.get("/Outlines")
-    if isinstance(root, pikepdf.Dictionary):
-        walk(root.get("/First"), 0)
+    # The next item of each level that is still open, innermost last.
+    stack: list[tuple[pikepdf.Object | None, int]] = (
+        [(root.get("/First"), 0)] if isinstance(root, pikepdf.Dictionary) else []
+    )
+    while stack:
+        node, level = stack.pop()
+        if not isinstance(node, pikepdf.Dictionary) or node.objgen in seen:
+            continue
+        seen.add(node.objgen)
+        out.append(f"{'  ' * level}{node.get('/Title', '')} -> {describe_action(pdf, node, pages)}")
+        stack.append((node.get("/Next"), level))
+        stack.append((node.get("/First"), level + 1))
     return out
 
 
@@ -506,11 +489,47 @@ def document_facts(pdf: pikepdf.Pdf) -> dict[str, Any]:
     }
 
 
-def page_geometry(path: pathlib.Path) -> list[str]:
-    out = run("pdfinfo", "-f", "1", "-l", "1000000", str(path))
-    sizes = re.findall(r"^Page\s+(\d+) size:\s*([\d.]+ x [\d.]+)", out, re.MULTILINE)
-    rots = dict(re.findall(r"^Page\s+(\d+) rot:\s*(\d+)", out, re.MULTILINE))
-    return [f"{size} pts, rotated {rots.get(n, '0')}" for n, size in sizes]
+def page_geometry(path: pathlib.Path, pop: Poppler, pages: int, max_pages: int) -> list[Page]:
+    """Every page as poppler reads it: the size and rotation pdfinfo prints, and the width
+    and height of the MediaBox, which pdftoppm renders. pikepdf and poppler can count a
+    damaged page tree differently, so the page cap applies to poppler's count too."""
+    out = pop.run("pdfinfo", "-box", "-f", "1", "-l", str(max_pages), str(path), pages=pages)
+    # pdfinfo prints the document's Info strings, line breaks and all, before its own
+    # "Pages:" line, so only what follows the last one is pdfinfo's.
+    counts = list(re.finditer(r"^Pages:\s+(\d+)$", out, re.MULTILINE))
+    if not counts:
+        raise ToolFailed(f"pdfinfo printed no page count for {path.name}")
+    count, out = counts[-1], out[counts[-1].end() :]
+    if int(count[1]) > max_pages:
+        raise LimitExceeded(
+            "pages",
+            max_pages,
+            f"{count[1]} pages as poppler reads them, over the page cap of {max_pages}, so the "
+            "pages were not compared",
+            value=int(count[1]),
+        )
+
+    def per_page(field: str, value: str) -> dict[int, tuple[str, ...]]:
+        found = re.findall(rf"^Page\s+(\d+) {field}:\s+{value}$", out, re.MULTILINE)
+        return {int(n): tuple(v) for n, *v in found}
+
+    # pdfinfo prints a size with %g, so a very large or small one has an exponent.
+    sizes = per_page("size", r"(\S+ x \S+) pts.*")
+    rots = per_page("rot", r"(\d+)")
+    boxes = per_page("MediaBox", r"(\S+)\s+(\S+)\s+(\S+)\s+(\S+)")
+    geometry = []
+    for n in range(1, int(count[1]) + 1):
+        if n not in sizes or n not in boxes:
+            raise ToolFailed(f"pdfinfo printed no size for page {n} of {path.name}")
+        x0, y0, x1, y1 = map(float, boxes[n])
+        rot = rots.get(n, ("0",))[0]
+        geometry.append((f"{sizes[n][0]} pts, rotated {rot}", abs(x1 - x0), abs(y1 - y0)))
+    return geometry
+
+
+def raster_pixels(page: Page) -> int:
+    """The pixels pdftoppm makes of a page at DPI, rounded up."""
+    return math.ceil(page[1] * DPI / 72) * math.ceil(page[2] * DPI / 72)
 
 
 def word(el: ET.Element) -> Word:
@@ -524,15 +543,17 @@ def word(el: ET.Element) -> Word:
     )
 
 
-def words(path: pathlib.Path) -> list[list[Word]]:
-    # pdftotext escapes the PDF's text in its XHTML; the same expat limits apply as for XMP.
-    root = ET.fromstring(run("pdftotext", "-bbox-layout", str(path), "-").encode())  # noqa: S314
+def words(path: pathlib.Path, pop: Poppler, pages: int) -> list[list[Word]]:
+    # pdftotext escapes markup in the PDF's text, but passes on control characters that XML
+    # cannot hold, which a PDF's text can map to.
+    text = xml_text(pop.run("pdftotext", "-bbox-layout", str(path), "-", pages=pages))
+    root = parse_xml(text.encode(), doctype=True)
     return [[word(w) for w in page.iter(XHTML + "word")] for page in root.iter(XHTML + "page")]
 
 
-def fonts(path: pathlib.Path) -> set[tuple[str, str, str, str]]:
+def fonts(path: pathlib.Path, pop: Poppler, pages: int) -> set[tuple[str, str, str, str]]:
     out: set[tuple[str, str, str, str]] = set()
-    for line in run("pdffonts", str(path)).splitlines()[2:]:
+    for line in pop.run("pdffonts", str(path), pages=pages).splitlines()[2:]:
         parts = line.rsplit(None, 5)
         if len(parts) != 6:
             continue
@@ -544,12 +565,14 @@ def fonts(path: pathlib.Path) -> set[tuple[str, str, str, str]]:
     return out
 
 
-def struct_tree(path: pathlib.Path) -> str:
+def struct_tree(path: pathlib.Path, pop: Poppler, pages: int) -> str:
     # Object numbers of referenced annotations depend on serialisation, and element IDs
     # on the producer's counters (Chrome's shift when a style tag is added). IDs are
     # renumbered in order of appearance, so a reference such as a TD's /Headers still
     # shows when it points at another element.
-    text = re.sub(r"Object \d+ \d+", "Object", run("pdfinfo", "-struct", str(path)))
+    text = re.sub(
+        r"Object \d+ \d+", "Object", pop.run("pdfinfo", "-struct", str(path), pages=pages)
+    )
     ids = {
         element_id: f"#{n}"
         for n, element_id in enumerate(dict.fromkeys(re.findall(r"<([^<>\s]+)>:", text)), start=1)
@@ -670,40 +693,86 @@ def compare_words(res: DocResult, base: list[list[Word]], head: list[list[Word]]
         )
 
 
-def text_diff(base: pathlib.Path, head: pathlib.Path) -> str:
-    a = run("pdftotext", "-layout", str(base), "-").splitlines()
-    b = run("pdftotext", "-layout", str(head), "-").splitlines()
+def text_diff(base: pathlib.Path, head: pathlib.Path, pop: Poppler, pages: tuple[int, int]) -> str:
+    a = pop.run("pdftotext", "-layout", str(base), "-", pages=pages[0]).splitlines()
+    b = pop.run("pdftotext", "-layout", str(head), "-", pages=pages[1]).splitlines()
     lines = list(difflib.unified_diff(a, b, "base", "head", lineterm="", n=2))
     if len(lines) > MAX_TEXT_DIFF_LINES:
         lines = [*lines[:MAX_TEXT_DIFF_LINES], f"... {len(lines) - MAX_TEXT_DIFF_LINES} more lines"]
     return "\n".join(lines)
 
 
-def rasterise(path: pathlib.Path, outdir: pathlib.Path, prefix: str) -> list[pathlib.Path]:
-    run("pdftoppm", "-r", str(DPI), "-png", str(path), str(outdir / prefix))
-    return sorted(outdir.glob(f"{prefix}-*.png"), key=lambda p: int(p.stem.rsplit("-", 1)[1]))
+def rasterise(
+    path: pathlib.Path, outdir: pathlib.Path, prefix: str, pop: Poppler, first: int, last: int
+) -> dict[int, pathlib.Path]:
+    """Pages first to last as PNG files in outdir, by page number."""
+    pop.run(
+        "pdftoppm",
+        "-r",
+        str(DPI),
+        "-f",
+        str(first),
+        "-l",
+        str(last),
+        "-png",
+        str(path),
+        str(outdir / prefix),
+        pages=last - first + 1,
+    )
+    return {int(p.stem.rsplit("-", 1)[1]): p for p in outdir.glob(f"{prefix}-*.png")}
 
 
 def compare_raster(
-    res: DocResult, base: pathlib.Path, head: pathlib.Path, tmp: pathlib.Path
+    res: DocResult,
+    base: pathlib.Path,
+    head: pathlib.Path,
+    tmp: pathlib.Path,
+    geometry: tuple[list[Page], list[Page]],
+    settings: Settings,
 ) -> None:
+    # A page on one side only is a page count finding already.
+    count = min(len(geometry[0]), len(geometry[1]))
+    sizes = {
+        n: max(raster_pixels(b), raster_pixels(h))
+        for n, (b, h) in enumerate(zip(*geometry, strict=False), start=1)
+    }
+    over = [n for n, size in sizes.items() if size > settings.max_pixels]
+    if over:
+        res.add(
+            "error",
+            "limits",
+            f"{len(over)} pages over the pixel cap of {settings.max_pixels} at {DPI} dpi, "
+            "so no page was rasterised: " + capped([f"page {n}: {sizes[n]} px" for n in over]),
+            pages=over,
+            data={"limit": "pixels", "cap": settings.max_pixels, "value": max(sizes.values())},
+        )
+        return
     changed: list[str] = []
     pages: list[int] = []
     changed_px = max_delta = 0
-    # A page on one side only is a page count finding already.
-    pairs = zip(rasterise(base, tmp, "base"), rasterise(head, tmp, "head"), strict=False)
-    for n, (a, b) in enumerate(pairs, start=1):
-        diff = pixels.compare_files(a, b, tolerance=0)
-        if diff.identical:
-            continue
-        changed.append(f"page {n}: {diff.summary}")
-        pages.append(n)
-        changed_px += diff.changed
-        max_delta = max(max_delta, diff.max_delta)
-        if len(res.visuals) < MAX_VISUAL_PAGES:
-            res.visuals.append(
-                Visual(f"page {n}", a.read_bytes(), b.read_bytes(), diff.overlay_png)
-            )
+    for first in range(1, count + 1, RASTER_BATCH_PAGES):
+        last = min(count, first + RASTER_BATCH_PAGES - 1)
+        bpng = rasterise(base, tmp, "base", settings.poppler, first, last)
+        hpng = rasterise(head, tmp, "head", settings.poppler, first, last)
+        try:
+            for n in range(first, last + 1):
+                if n not in bpng or n not in hpng:
+                    raise ToolFailed(f"pdftoppm wrote no image of page {n}")
+                a, b = bpng[n], hpng[n]
+                diff = pixels.compare_files(a, b, 0, settings.max_pixels)
+                if diff.identical:
+                    continue
+                changed.append(f"page {n}: {diff.summary}")
+                pages.append(n)
+                changed_px += diff.changed
+                max_delta = max(max_delta, diff.max_delta)
+                if len(res.visuals) < MAX_VISUAL_PAGES:
+                    res.visuals.append(
+                        Visual(f"page {n}", a.read_bytes(), b.read_bytes(), diff.overlay_png)
+                    )
+        finally:
+            for png in [*bpng.values(), *hpng.values()]:
+                png.unlink()
     if changed:
         res.add(
             "raster",
@@ -725,15 +794,12 @@ def readable_copy(
     return copy
 
 
-def compare(
-    res: DocResult,
-    base: pathlib.Path,
-    head: pathlib.Path,
-    passwords: list[str],
-    critical_attachments: Collection[str] = (),
-) -> None:
-    """critical_attachments: attachment names, matched without case, whose loss is a checks
-    finding, the block class, instead of a structure one."""
+def compare(res: DocResult, base: pathlib.Path, head: pathlib.Path, settings: Settings) -> None:
+    """A lost attachment named in settings.critical_attachments, matched without case, is a
+    checks finding, the block class, instead of a structure one."""
+    passwords = list(settings.passwords)
+    # Findings already made come from results.json, not from the files.
+    own = len(res.findings)
     opened = {}
     for side, path in (("base", base), ("head", head)):
         try:
@@ -760,6 +826,16 @@ def compare(
         if output.digest(output.PDF, normalised_hash(base, bpw, drop_tool=False)) == res.output:
             return
         res.base_pages, res.head_pages = len(bpdf.pages), len(hpdf.pages)
+        most = max(res.base_pages, res.head_pages)
+        if most > settings.max_pages:
+            res.add(
+                "error",
+                "limits",
+                f"{most} pages, over the page cap of {settings.max_pages}, so the pages were "
+                "not compared",
+                data={"limit": "pages", "cap": settings.max_pages, "value": most},
+            )
+            return
         bfacts, hfacts = document_facts(bpdf), document_facts(hpdf)
         if normalised_hash(base, bpw, drop_tool=True) == normalised_hash(head, hpw, drop_tool=True):
             compare_dicts(
@@ -770,7 +846,7 @@ def compare(
                 bfacts["tool_info"] | bfacts["xmp_tool"],
                 hfacts["tool_info"] | hfacts["xmp_tool"],
             )
-            if not res.findings:
+            if len(res.findings) == own:
                 res.add("metadata", "metadata", "Producer or Creator differ")
             return
         with tempfile.TemporaryDirectory() as t:
@@ -780,9 +856,11 @@ def compare(
                 readable_copy(hpdf, head, tmp, "head"),
             )
             try:
-                compare_layers(res, bfacts, hfacts, bread, hread, tmp, critical_attachments)
+                compare_layers(res, bfacts, hfacts, bread, hread, tmp, settings)
             except ToolFailed as e:
                 res.add("error", "read", f"poppler cannot read one side: {e}")
+            except LimitExceeded as e:
+                res.add("error", "limits", str(e), data=e.data)
     finally:
         bpdf.close()
         hpdf.close()
@@ -795,19 +873,25 @@ def compare_layers(
     base: pathlib.Path,
     head: pathlib.Path,
     tmp: pathlib.Path,
-    critical_attachments: Collection[str] = (),
+    settings: Settings,
 ) -> None:
-    if res.base_pages != res.head_pages:
+    own = len(res.findings)
+    pop = settings.poppler
+    bpages, hpages = res.base_pages or 0, res.head_pages or 0
+    if bpages != hpages:
         res.add(
             "layout",
             "pages",
-            f"page count {res.base_pages} -> {res.head_pages}",
-            data={"base": res.base_pages, "head": res.head_pages},
+            f"page count {bpages} -> {hpages}",
+            data={"base": bpages, "head": hpages},
         )
-    bgeo, hgeo = page_geometry(base), page_geometry(head)
+    bgeo = page_geometry(base, pop, bpages, settings.max_pages)
+    hgeo = page_geometry(head, pop, hpages, settings.max_pages)
+    # From here on poppler reads the files, so its page counts size the timeouts.
+    bpages, hpages = len(bgeo), len(hgeo)
     # A page on one side only is a page count finding already.
     pairs = enumerate(zip(bgeo, hgeo, strict=False), start=1)
-    geo = {n: f"page {n} {a} -> {b}" for n, (a, b) in pairs if a != b}
+    geo = {n: f"page {n} {a[0]} -> {b[0]}" for n, (a, b) in pairs if a[0] != b[0]}
     if geo:
         res.add(
             "layout",
@@ -815,8 +899,8 @@ def compare_layers(
             "page size or rotation changed: " + capped(list(geo.values())),
             pages=list(geo),
         )
-    compare_words(res, words(base), words(head))
-    bf, hf = fonts(base), fonts(head)
+    compare_words(res, words(base, pop, bpages), words(head, pop, hpages))
+    bf, hf = fonts(base, pop, bpages), fonts(head, pop, hpages)
     if bf != hf:
         res.add(
             "fonts",
@@ -835,7 +919,7 @@ def compare_layers(
         ("tag_attributes", "tags"),
     ):
         compare_lists(res, "structure", layer, key.replace("_", " "), bfacts[key], hfacts[key])
-    bs, hs = struct_tree(base), struct_tree(head)
+    bs, hs = struct_tree(base, pop, bpages), struct_tree(head, pop, hpages)
     if bs != hs:
         diff = [
             l
@@ -868,7 +952,7 @@ def compare_layers(
             data={"base": bfacts["encryption"], "head": hfacts["encryption"]},
         )
     ba, ha = bfacts["attachments"], hfacts["attachments"]
-    critical = {n.lower() for n in critical_attachments}
+    critical = {n.lower() for n in settings.critical_attachments}
     for name in sorted(ba.keys() - ha.keys()):
         if name.lower() in critical:
             res.add(
@@ -895,9 +979,9 @@ def compare_layers(
         bfacts["tool_info"] | bfacts["xmp_tool"],
         hfacts["tool_info"] | hfacts["xmp_tool"],
     )
-    compare_raster(res, base, head, tmp)
-    if any(f.cls not in ("metadata",) for f in res.findings):
-        res.text_diff = text_diff(base, head)
+    compare_raster(res, base, head, tmp, (bgeo, hgeo), settings)
+    if any(f.cls != "metadata" for f in res.findings[own:]):
+        res.text_diff = text_diff(base, head, pop, (bpages, hpages))
     else:
         res.add(
             "unexplained",

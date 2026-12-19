@@ -6,7 +6,7 @@ import shutil
 
 import pikepdf
 import pytest
-from helpers import FIXTURES, candidates, summary
+from helpers import FIXTURES, candidates, summary, with_nested_xmp_tool
 
 from renderdiff import output
 from renderdiff.__main__ import main
@@ -90,7 +90,7 @@ def test_report_files_are_written(tmp_path, capsys):
     md = (out / "summary.md").read_text(encoding="utf-8")
     assert capsys.readouterr().out == md
     # The line names the worst class's own finding, not the raster finding after it.
-    assert '- `doc.pdf` **content**: text changed (1 places): page 1: "due" -> "paid"' in md
+    assert '- `doc.pdf` **content**: `text changed (1 places): page 1: "due" -> "paid"`' in md
     html = (out / "report.html").read_text(encoding="utf-8")
     assert html.count("data:image/png;base64,") == 3
     assert "paid" in html
@@ -101,7 +101,7 @@ def test_report_files_are_written(tmp_path, capsys):
 def test_the_summary_line_names_the_worst_class_when_it_is_not_found_first(tmp_path):
     _, out = run(tmp_path, FIXTURES / "doc.pdf", FIXTURES / "doc-font.pdf")
     assert summary(out)["docs"][0]["findings"][0]["class"] == "layout"
-    assert "- `doc.pdf` **fonts**: fonts: added LiberationMono" in (out / "summary.md").read_text(
+    assert "- `doc.pdf` **fonts**: `fonts: added LiberationMono" in (out / "summary.md").read_text(
         encoding="utf-8"
     )
 
@@ -190,7 +190,7 @@ def test_results_json_status_and_checks(tmp_path):
     assert rules["data"] == {"check": "pdfua", "fixed": [], "new": ["7.18.5-1"]}
     assert code == 1 and s["verdict"] == "block"
     md = (out / "summary.md").read_text(encoding="utf-8")
-    assert "Base: renderer chrome 157.0.1, os linux. Head: renderer chrome 158.0.2." in md
+    assert "Base: `renderer chrome 157.0.1, os linux`. Head: `renderer chrome 158.0.2`." in md
     assert {c["id"]: c["context"] for c in candidates(out)}["flip"] == {
         "base": "renderer chrome 157.0.1, os linux",
         "head": "renderer chrome 158.0.2",
@@ -468,3 +468,66 @@ def test_results_json_with_half_a_surrogate_pair_is_trouble(tmp_path, capsys):
     )
     assert run(tmp_path, root, root)[0] == 2
     assert "not valid Unicode text" in capsys.readouterr().err
+
+
+def test_a_small_size_and_time_change_gives_no_note(tmp_path):
+    # doc-rect.pdf is under 10% larger, and 1.0 s -> 3.0 s is 50% slower by exactly 2 s.
+    base = side(
+        tmp_path, "base", {"d": {"file": "d.pdf", "seconds": 1.0}}, files=[("d.pdf", "doc.pdf")]
+    )
+    head = side(
+        tmp_path,
+        "head",
+        {"d": {"file": "d.pdf", "seconds": 3.0}},
+        files=[("d.pdf", "doc-rect.pdf")],
+    )
+    _, out = run(tmp_path, base, head)
+    doc = summary(out)["docs"][0]
+    assert doc["class"] == "raster" and doc["notes"] == []
+
+
+def head_only(edit):
+    return lambda p, label: label == "head" and edit(p)
+
+
+@pytest.mark.parametrize(
+    "files, edit, expected",
+    [
+        # The no-op content stream of test_pdf: no layer names why the bytes differ.
+        (
+            "d.pdf",
+            head_only(lambda p: p.pages[0].contents_add(pikepdf.Stream(p, b"q Q"))),
+            ["unexplained", "checks"],
+        ),
+        (
+            "d.pdf",
+            head_only(lambda p: setattr(p.docinfo, "Producer", pikepdf.String("x"))),
+            ["metadata", "checks"],
+        ),
+        # Only the metadata fallback names this tool change.
+        (
+            "d.pdf",
+            lambda p, label: with_nested_xmp_tool(label)(p),
+            ["metadata", "checks"],
+        ),
+        ("d.png", None, ["unexplained", "checks"]),
+    ],
+)
+def test_a_check_finding_never_hides_what_the_files_show(tmp_path, files, edit, expected):
+    """A checks finding from results.json never stands in for the unexplained or the metadata
+    fallback: an accepted entry for checks would then accept an unnamed byte change."""
+    roots = {}
+    for label, passed in (("base", True), ("head", False)):
+        root = side(tmp_path, label, {"d": {"file": files, "checks": {"pdfa": {"passed": passed}}}})
+        roots[label] = root
+        if files.endswith(".pdf"):
+            with pikepdf.open(FIXTURES / "doc.pdf") as p:
+                edit(p, label)
+                p.save(root / files, fix_metadata_version=False)
+        else:
+            from PIL import Image
+
+            with Image.open(FIXTURES / "card.png") as img:
+                img.save(root / files, compress_level=1 if label == "head" else 9)
+    _, out = run(tmp_path, roots["base"], roots["head"])
+    assert summary(out)["docs"][0]["classes"] == expected

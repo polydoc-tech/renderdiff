@@ -5,10 +5,11 @@ import re
 
 import pikepdf
 import pytest
-from helpers import FIXTURES, compare, messages
+from helpers import FIXTURES, POPPLER, compare, messages, with_nested_xmp_tool
 
 from renderdiff import output, pdf
 from renderdiff.model import DocResult
+from renderdiff.poppler import Poppler
 
 
 def is_pdf_output(value):
@@ -312,9 +313,9 @@ def test_a_changed_tag_is_structure(edited):
 
 
 def test_element_ids_renumber_but_references_still_count():
-    base = pdf.struct_tree(FIXTURES / "doc.pdf")
+    base = pdf.struct_tree(FIXTURES / "doc.pdf", POPPLER, pages=1)
     assert "<#1>:" in base and "(#1)" in base
-    assert base == pdf.struct_tree(FIXTURES / "doc-moved.pdf")
+    assert base == pdf.struct_tree(FIXTURES / "doc-moved.pdf", POPPLER, pages=1)
 
 
 def th_ids():
@@ -465,12 +466,13 @@ def test_form_fields_are_structure(edited):
 def test_a_poppler_failure_is_this_documents_error(edited, monkeypatch):
     # Real poppler, pointed at a file that does not exist, stands in for a PDF that
     # pikepdf opens and poppler rejects.
-    real = pdf.run
-    monkeypatch.setattr(
-        pdf,
-        "run",
-        lambda *cmd: real(*cmd[:-1], "/no/such.pdf") if cmd[0] == "pdffonts" else real(*cmd),
-    )
+    real = Poppler.run
+
+    def run(self, program, *args, pages):
+        args = (*args[:-1], "/no/such.pdf") if program == "pdffonts" else args
+        return real(self, program, *args, pages=pages)
+
+    monkeypatch.setattr(Poppler, "run", run)
     res = compare(FIXTURES / "doc.pdf", FIXTURES / "doc-text.pdf")
     assert res.cls == "error"
     assert "poppler cannot read one side: pdffonts" in messages(res, "error")
@@ -598,3 +600,93 @@ def test_repeated_words_pair_in_order():
     pdf.compare_words(res, [page], [[*page[:1], ("b", 2.0, 0.0, 3.0, 1.0), *page[1:]]])
     assert res.classes == ["content"]
     assert 'added "b"' in messages(res, "content")
+
+
+# Negative and missing tests from the audit of 2026-12-19.
+
+
+def test_producer_with_a_real_change_is_not_metadata_only(edited):
+    def producer(p):
+        p.docinfo.Producer = pikepdf.String("another producer")
+
+    res = compare(FIXTURES / "doc.pdf", edited("doc-text.pdf", producer))
+    assert res.classes == ["metadata", "raster", "content"]
+
+
+def with_xmp_tool(tool):
+    def fn(p):
+        with p.open_metadata(set_pikepdf_as_editor=False, update_docinfo=False) as meta:
+            meta["xmp:CreatorTool"] = tool
+            meta["dc:title"] = "Service report"
+
+    return fn
+
+
+def test_an_xmp_creator_tool_alone_is_metadata(edited):
+    res = compare(edited("doc.pdf", with_xmp_tool("one")), edited("doc.pdf", with_xmp_tool("two")))
+    assert res.classes == ["metadata"]
+    assert messages(res, "metadata") == (
+        "producer: {http://ns.adobe.com/xap/1.0/}CreatorTool ['one'] -> ['two']"
+    )
+
+
+def test_a_tool_change_no_fact_names_is_still_metadata(edited):
+    def nested(tool):
+        return edited("doc.pdf", with_nested_xmp_tool(tool), fix_metadata_version=False)
+
+    res = compare(nested("one"), nested("two"))
+    assert res.classes == ["metadata"]
+    assert messages(res, "metadata") == "Producer or Creator differ"
+
+
+def retag(p):
+    """Every font subset tag of doc.pdf replaced, as another subsetting run could do."""
+
+    def renamed(name):
+        return pikepdf.Name(re.sub(r"^/[A-Z]{6}\+", "/QWERTY+", str(name)))
+
+    for font in p.pages[0].Resources.Font.values():
+        font.BaseFont = renamed(font.BaseFont)
+        for cid in font.get("/DescendantFonts", []):
+            cid.BaseFont = renamed(cid.BaseFont)
+            cid.FontDescriptor.FontName = renamed(cid.FontDescriptor.FontName)
+
+
+def test_a_new_subset_tag_alone_is_not_fonts(edited):
+    head = edited("doc.pdf", retag)
+    assert "QWERTY+" in POPPLER.run("pdffonts", str(head), pages=1)
+    res = compare(FIXTURES / "doc.pdf", head)
+    assert res.classes == ["unexplained"]
+
+
+def test_catalog_additional_actions_are_structure(edited):
+    def aa(p):
+        p.Root.AA = pikepdf.Dictionary(
+            WC=pikepdf.Dictionary(S=pikepdf.Name.JavaScript, JS=pikepdf.String("app.alert(1)"))
+        )
+
+    res = compare(FIXTURES / "doc.pdf", edited("doc.pdf", aa))
+    assert res.classes == ["structure"]
+    assert "catalog: /AA (none) -> {'/WC': 'javascript sha256" in messages(res, "structure")
+
+
+def test_a_javascript_name_tree_is_structure(edited):
+    def js(p):
+        action = pikepdf.Dictionary(S=pikepdf.Name.JavaScript, JS=pikepdf.String("app.alert(1)"))
+        p.Root.Names = pikepdf.Dictionary(
+            JavaScript=pikepdf.Dictionary(Names=[pikepdf.String("hello"), action])
+        )
+
+    res = compare(FIXTURES / "doc.pdf", edited("doc.pdf", js))
+    assert res.classes == ["structure"]
+    assert "/Names /JavaScript (none) -> {'hello': 'javascript sha256" in messages(res, "structure")
+
+
+def test_links_in_another_order_are_structure(edited):
+    def swap(p):
+        annots = p.pages[0].Annots
+        p.pages[0].Annots = pikepdf.Array([annots[1], annots[0], *list(annots)[2:]])
+
+    res = compare(FIXTURES / "doc.pdf", edited("doc.pdf", swap))
+    assert "structure" in res.classes
+    assert "links: order changed" in messages(res, "structure")

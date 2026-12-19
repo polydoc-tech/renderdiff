@@ -99,3 +99,19 @@ def test_unreadable_images_are_errors(tmp_path):
     base_broken = compare(broken, FIXTURES / "card.png")
     assert base_broken.classes == ["error"]
     assert base_broken.output == compare(FIXTURES / "card.png", FIXTURES / "card.png").output
+
+
+@pytest.mark.parametrize("step, expected", [(0, "unexplained"), (1, "raster")])
+def test_the_lossy_tolerance_edge(tmp_path, step, expected):
+    # Lossless WebP keeps every value exactly, and WebP counts as lossy, so its tolerance
+    # applies. One channel of one pixel moves by the tolerance, or by one more.
+    arr = pixels("card.png")
+    moved = arr.copy()
+    value = int(moved[5, 5, 0])
+    delta = image.LOSSY_CHANNEL_TOLERANCE + step
+    moved[5, 5, 0] = value - delta if value >= delta else value + delta
+    base = save(tmp_path, "base.webp", arr, lossless=True)
+    head = save(tmp_path, "head.webp", moved, lossless=True)
+    res = compare(base, head)
+    assert res.classes == [expected]
+    assert res.findings[0].data["max_delta"] == delta

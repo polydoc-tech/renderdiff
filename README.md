@@ -14,7 +14,9 @@ it on Linux only.
 
 ```sh
 renderdiff compare BASE HEAD [--out DIR] [--accepted FILE] [--fail-on review|block|never]
-                             [--password PW] [--critical-attachment NAME]
+                             [--password PW] [--password-file FILE] [--critical-attachment NAME]
+                             [--max-pixels N] [--max-pages N] [--page-timeout SECONDS]
+                             [--poppler-path DIR]
 renderdiff accept OUT --id PATTERN --reason TEXT [--tag TAG] [--accepted FILE]
 ```
 
@@ -24,7 +26,10 @@ document, whatever their names. In a directory, every `.pdf`, `.png`, `.jpg`, `.
 file is a document, and its relative path is its id. A directory can also hold a `results.json`
 with free-form labels for the side, and per document the status of the step that produced it, its
 render time, a PDF password and the verdicts of other checks (see [Formats](#formats)).
-`--password` is tried on every encrypted PDF. `--critical-attachment` names a PDF attachment
+`--password` is tried on every encrypted PDF. Other users of the machine can see a command
+line, so `--password-file` is the safer way: a UTF-8 file with one password per line. A password in
+`results.json` is plain text too, in a file that may end up in a repository or a CI artifact.
+`--critical-attachment` names a PDF attachment
 whose loss is a `checks` finding rather than a `structure` one, such as `factur-x.xml` for
 e-invoices; names match without case, and the option repeats.
 
@@ -48,7 +53,7 @@ given. See [Accepting a diff](#accepting-a-diff).
 |---|---|
 | 0 | No unaccepted diff at or above `--fail-on`. |
 | 1 | At least one unaccepted diff at or above `--fail-on`. |
-| 2 | Trouble: bad arguments, an unreadable input or `accepted.json`, a tool that crashed. |
+| 2 | Trouble: bad arguments, an unreadable input or `accepted.json`, poppler missing, a crash of the run itself. |
 
 `--fail-on review`, the default, fails on any class that needs a review. `--fail-on block` fails
 only on the block classes, `checks` and `error`. `--fail-on never` reports and exits 0. The
@@ -70,18 +75,60 @@ Each document gets the worst class it hits, in this order:
 | fonts | The set of fonts changed: name without the subset tag, type, encoding, embedded or not. | review |
 | structure | Links and their targets, other annotations, outline, tag tree and its elements' `/Alt`, `/ActualText`, `/Lang`, `/E` and `/T`, RoleMap, `/Lang`, `/Version` and other catalog entries, open and additional actions, form fields, name trees, document info, XMP values, the PDF version in the header, encryption settings, attachments. A screenshot's image format. | review |
 | checks | A check verdict or its failing rules changed (from `results.json`), or a critical attachment is missing. | block |
-| error | A document is on one side only, has no output, cannot be read, or the status of its producing step changed. | block |
+| error | A document is on one side only, has no output, cannot be read, hits a [limit](#limits), or the status of its producing step changed. renderdiff failing on one document is an error of that document; the others are still compared. | block |
 
 Normalisation is what makes two renders of the same input identical. It removes document dates,
 XMP dates (`dc:date` included) and IDs, the dates in an attached file's `/Params`, the trailer
 `/ID`, object numbering, object streams and stream compression. An encrypted PDF is compared
-decrypted, and its encryption settings stay part of its hash. Tag tree element IDs are renumbered
+decrypted, and its encryption settings stay part of its hash. XMP that is not XML, or that has a
+`DOCTYPE` or an entity declaration, is compared by its bytes, dates included. Tag tree element IDs are renumbered
 in order of appearance, in the hash (`/ID`, the `/IDTree` and `/Headers`) and in the tag tree the
 structure layer compares. The normaliser is tuned on Chrome output; other producers are untested.
 
 The layout tolerance (0.5 pt) and the lossy tolerance (16 per channel) are provisional. They are
 `LAYOUT_TOLERANCE_PT` in [src/renderdiff/pdf.py](src/renderdiff/pdf.py) and
 `LOSSY_CHANNEL_TOLERANCE` in [src/renderdiff/image.py](src/renderdiff/image.py).
+
+## Limits
+
+Each cap protects the machine from a document built to use up memory or time. A document that
+hits one gets an `error` finding on the layer `limits`, and is never reported as identical. The
+caps are on by default; raise one with its flag when a document of yours needs it.
+
+| Cap | Default | Flag |
+|---|---|---|
+| Pixels of a screenshot, or of a PDF page at 100 dpi | 50000000 | `--max-pixels` |
+| Pages of a PDF | 10000 | `--max-pages` |
+| Time a poppler program may take per page it reads, with at least 60 seconds a call | 5 seconds | `--page-timeout` |
+
+A pair of images at the pixel cap takes about 2.4 GB of memory. A page over the pixel cap is
+refused before poppler renders it. Pages are rendered 50 at a time, and each batch is deleted once
+compared.
+
+renderdiff runs `pdfinfo`, `pdffonts`, `pdftotext` and `pdftoppm` by absolute path. It looks for
+them only in `--poppler-path` when given, and otherwise in the absolute directories on `PATH`. A
+relative entry of `PATH`, such as `.`, is skipped, so a program planted in a checkout does not run.
+`summary.json` records the paths it used. When the inputs hold
+a PDF and poppler is missing, the run stops at the start with an install hint.
+
+Input that would make a report unsafe is trouble (exit 2), not a finding:
+
+- a file, or a `results.json`, that leads outside its `BASE` or `HEAD` directory through a
+  symlink;
+- a document id with a control character, a line break or a bidirectional control.
+
+## Using it safely
+
+- Run it with no network, as with `docker run --network none`. It needs none.
+- `report.html` holds images of the pages compared, so treat it as confidential as the documents.
+  It runs no script and loads nothing: its Content Security Policy allows inline styles and
+  `data:` images only.
+- `summary.md` quotes every value that comes from a document, a file name or `results.json` in a
+  code span, on one line, with control and bidirectional characters replaced. Pasted into a pull
+  request, it renders no link, image, HTML or mention, and printed in a CI log it starts no
+  command.
+- Run `accept` only on an output directory from a run you trust. `accept` takes whatever
+  `accept-candidates.json` holds and prints each entry it adds, with its classes and output.
 
 ## Accepting a diff
 
@@ -103,7 +150,7 @@ diff. A pattern that matches no unaccepted diff is an error. A diff that `accept
 already is left as it is, so a second run over the same output directory never rewrites a reason.
 `accept` refuses an empty reason, writes the entries sorted by id in one fixed layout, so that two
 pull requests that accept different documents rarely conflict, and replaces an older entry for
-the same id and output that lacks a class. `--tag` adds a free label, such as
+the same id and output that lacks a class. It prints each entry it adds. `--tag` adds a free label, such as
 `reader-visible`. Commit `accepted.json` with the change that caused the diff. In CI, keep
 `accepted.json` read-only: accept from a laptop, or from the downloaded output directory.
 
@@ -153,8 +200,8 @@ schemas accept and refuse the same `results.json` files and `accepted.json` entr
   differs from `accepted.json` only in its empty reasons.
 - `summary.json`, `renderdiff-summary/1`: [schemas/summary-1.json](schemas/summary-1.json).
 
-`summary.json` holds the tool's version, its normalisers and the versions of pikepdf, qpdf, Pillow,
-numpy and poppler; the settings of the run; the `verdict` (`pass`, `review` or `block`); the
+`summary.json` holds the tool's version, its normalisers, the versions of pikepdf, qpdf, Pillow,
+numpy, poppler and expat, and the poppler programs it ran; the settings of the run, caps included; the `verdict` (`pass`, `review` or `block`); the
 `exit_code`; the sides' labels; the number of documents per class; per document its id, kind,
 classes, whether it is `open`, its `output`, the entry that accepted it and its findings; and the
 `stale` entries with their `cause` (`no-match`, or `normaliser`). Each finding has a `class`, a
@@ -174,7 +221,7 @@ document's class and output as properties, and for an accepted one the reason an
 | `presence` | Whether each side has the document and an output for it. | `sides`: the sides without one |
 | `status` | The status of the producing step, and what a failed step wrote. | `base`, `head` |
 | `checks` | The check verdicts and failing rules in `results.json`. | `check`, `base`, `head`, `fixed`, `new` |
-| `read` | Whether each side can be opened as a PDF or an image, and read by poppler. | `side` |
+| `read` | Whether each side can be opened as a PDF or an image, and read by poppler, and whether renderdiff could compare the document at all. | `side`, `exception` |
 | `bytes` | The bytes of a file that is neither a PDF nor an image. | none |
 | `hash` | The normalised file, when no other layer names a difference. | `changed_px`, `max_delta`, `tolerance` (screenshots) |
 | `metadata` | Producer and Creator, in the document info and in XMP. | `keys` |
@@ -196,5 +243,6 @@ document's class and output as properties, and for an accepted one the reason an
 | `format` | A screenshot's image format. | `base`, `head` |
 | `dimensions` | A screenshot's width and height. | `base`, `head` |
 | `pixels` | A screenshot's decoded pixels. | `changed_px`, `max_delta`, `tolerance` |
+| `limits` | The caps in [Limits](#limits): pixels, pages and seconds. | `limit` (`pixels`, `pages` or `seconds`), `cap`, `value`, `side` |
 
 Licence: [MIT](LICENSE).

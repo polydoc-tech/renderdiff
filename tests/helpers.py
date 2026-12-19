@@ -10,9 +10,12 @@ import jsonschema
 
 from renderdiff import core, inputs
 from renderdiff.model import DocResult
+from renderdiff.poppler import Poppler
+from renderdiff.settings import Settings
 
 FIXTURES = pathlib.Path(__file__).parent / "fixtures"
 SCHEMAS = pathlib.Path(__file__).parent.parent / "schemas"
+POPPLER = Poppler.find()
 
 
 def compare(
@@ -20,14 +23,20 @@ def compare(
     head: pathlib.Path,
     passwords: Iterable[str] = (),
     critical_attachments: Collection[str] = (),
+    **settings: Any,
 ) -> DocResult:
-    return core.compare_entry(
-        "doc",
-        inputs.Entry("doc", base),
-        inputs.Entry("doc", head),
-        list(passwords),
-        critical_attachments,
+    """One document, compared as compare_sides would, with Settings(**settings)."""
+    s = Settings(
+        passwords=tuple(passwords),
+        critical_attachments=tuple(critical_attachments),
+        **{"poppler": POPPLER, **settings},
     )
+    [res] = core.compare_sides(
+        inputs.Side({}, {"doc": inputs.Entry("doc", base)}),
+        inputs.Side({}, {"doc": inputs.Entry("doc", head)}),
+        s,
+    )
+    return res
 
 
 def messages(res: DocResult, cls: str) -> str:
@@ -70,3 +79,20 @@ def candidates(out: pathlib.Path) -> list[dict[str, Any]]:
     validate("candidates-2.json", data, strict_copy=True)
     entries: list[dict[str, Any]] = data["entries"]
     return entries
+
+
+def with_nested_xmp_tool(tool):
+    """XMP whose only CreatorTool sits below another element: the tool-free hash drops it,
+    but the tool facts list only top-level properties."""
+    body = (
+        b'<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/">'
+        b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description '
+        b'xmlns:t="urn:t" xmlns:xmp="http://ns.adobe.com/xap/1.0/"><t:v><xmp:CreatorTool>'
+        + tool.encode()
+        + b'</xmp:CreatorTool></t:v></rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end="w"?>'
+    )
+
+    def fn(p):
+        p.Root.Metadata = p.make_stream(body)
+
+    return fn

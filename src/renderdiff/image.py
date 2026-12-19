@@ -7,7 +7,7 @@ import numpy as np
 from PIL import UnidentifiedImageError
 
 from . import output, pixels
-from .model import DocResult, Visual
+from .model import DocResult, LimitExceeded, Visual
 
 # A renderer's JPEG and WebP encoders change between versions (Chrome's do), so their noise
 # is not a change. A channel difference at or below this counts as noise. Provisional: set
@@ -22,20 +22,23 @@ def pixel_hash(arr: np.ndarray) -> str:
     return hashlib.sha256(prefix + arr.tobytes()).hexdigest()
 
 
-def output_of(path: pathlib.Path) -> str:
-    """The output key of one screenshot: its pixels, or its raw bytes when it cannot be read."""
+def output_of(path: pathlib.Path, max_pixels: int) -> str:
+    """The output key of one screenshot: its pixels, or its raw bytes when it cannot be read
+    within the pixel cap."""
     try:
-        arr, _ = pixels.load(path)
-    except (UnidentifiedImageError, OSError):
+        arr, _ = pixels.load(path, max_pixels)
+    except (UnidentifiedImageError, OSError, LimitExceeded):
         return output.raw(path.read_bytes())
     return output.digest(output.IMAGE, pixel_hash(arr))
 
 
-def compare(res: DocResult, base: pathlib.Path, head: pathlib.Path) -> None:
+def compare(res: DocResult, base: pathlib.Path, head: pathlib.Path, max_pixels: int) -> None:
     loaded = {}
+    # Findings already made come from results.json, not from the files.
+    own = len(res.findings)
     for side, path in (("base", base), ("head", head)):
         try:
-            loaded[side] = pixels.load(path)
+            loaded[side] = pixels.load(path, max_pixels)
         except (UnidentifiedImageError, OSError) as e:
             res.add(
                 "error",
@@ -43,6 +46,8 @@ def compare(res: DocResult, base: pathlib.Path, head: pathlib.Path) -> None:
                 f"the {side} output is not a readable image: {e}",
                 data={"side": side},
             )
+        except LimitExceeded as e:
+            res.add("error", "limits", f"the {side} output: {e}", data={"side": side, **e.data})
     if "head" not in loaded:
         res.output = output.raw(head.read_bytes())
         return
@@ -72,7 +77,7 @@ def compare(res: DocResult, base: pathlib.Path, head: pathlib.Path) -> None:
     diff = pixels.compare_arrays(barr, harr, tolerance)
     data = {"changed_px": diff.changed, "max_delta": diff.max_delta, "tolerance": tolerance}
     if diff.identical:
-        if not res.findings:
+        if len(res.findings) == own:
             res.add("unexplained", "hash", f"the bytes differ, decoded {diff.summary}", data=data)
         return
     res.add("raster", "pixels", diff.summary, data=data)

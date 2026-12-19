@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from typing import Any, TypeGuard
 
 from .model import HarnessError
+from .text import UNSAFE
 
 KINDS = {".pdf": "pdf", ".png": "image", ".jpg": "image", ".jpeg": "image", ".webp": "image"}
 VERSION = 1
@@ -71,11 +72,28 @@ def lone_surrogate(data: object) -> bool:
     return False
 
 
+def id_problem(doc: str) -> str | None:
+    """Why doc cannot be a document id, or None. An id is shown in reports, on the terminal and
+    in accepted.json, so it must not hold a control or bidi character (text.UNSAFE)."""
+    if lone_surrogate(doc):
+        return "a file name that is not UTF-8 cannot be a document id"
+    if UNSAFE.search(doc):
+        return "a document id must not hold a control character, a line break or a bidi control"
+    return None
+
+
 def doc_id(path: pathlib.Path, root: pathlib.Path) -> str:
     name = path.relative_to(root).as_posix()
-    if lone_surrogate(name):
-        raise HarnessError(f"{path!r}: a file name that is not UTF-8 cannot be a document id")
+    if problem := id_problem(name):
+        raise HarnessError(f"{path!r}: {problem}")
     return name
+
+
+def inside(path: pathlib.Path, root: pathlib.Path) -> pathlib.Path:
+    """path, unless it resolves outside root: a symlink could show any file in the report."""
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise HarnessError(f"{str(path)!r} leads outside {str(root)!r}")
+    return path
 
 
 def load(path: pathlib.Path) -> Side:
@@ -85,8 +103,11 @@ def load(path: pathlib.Path) -> Side:
         raise HarnessError(f"{path} is neither a file nor a directory")
     results = path / "results.json"
     if not results.exists():
-        files = sorted(p for p in path.rglob("*") if p.is_file() and p.suffix.lower() in KINDS)
+        files = sorted(
+            inside(p, path) for p in path.rglob("*") if p.is_file() and p.suffix.lower() in KINDS
+        )
         return Side({}, {doc_id(p, path): Entry(doc_id(p, path), p) for p in files})
+    inside(results, path)
     try:
         data = json.loads(results.read_text(encoding="utf-8"))
     except ValueError as e:
@@ -113,6 +134,8 @@ def entry(root: pathlib.Path, results: pathlib.Path, doc: str, spec: object) -> 
     where = f"{results}: doc {doc!r}"
     if not doc:
         raise HarnessError(f"{results}: a doc id must not be empty")
+    if problem := id_problem(doc):
+        raise HarnessError(f"{where}: {problem}")
     if not isinstance(spec, dict) or set(spec) - DOC_KEYS:
         raise HarnessError(f"{where} allows only {sorted(DOC_KEYS)}")
     if problem := spec_problem(spec):
@@ -131,6 +154,10 @@ def entry(root: pathlib.Path, results: pathlib.Path, doc: str, spec: object) -> 
     return Entry(
         doc, file, status, spec.get("seconds"), spec.get("password"), spec.get("checks", {})
     )
+
+
+def has_pdf(*sides: Side) -> bool:
+    return any(e.kind == "pdf" for side in sides for e in side.entries.values())
 
 
 def is_number(value: object) -> TypeGuard[int | float]:
