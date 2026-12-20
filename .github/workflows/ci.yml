@@ -71,6 +71,39 @@ jobs:
       - run: uv run --no-sync coverage combine
       - run: uv run --no-sync coverage report
 
+  # macOS and Windows are best effort (README, Install): ci-ok does not wait for these legs, so a
+  # failure on them does not block a merge. Each gets poppler the way the README tells its users.
+  test-other-os:
+    name: test (${{ matrix.os }}, 3.15)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+          python-version: '3.15'
+      - name: poppler from Homebrew
+        if: ${{ runner.os == 'macOS' }}
+        run: brew install poppler
+      - name: poppler from conda-forge, with the runner's own Miniconda
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          & "$env:CONDA\Scripts\conda.exe" create --yes --quiet --prefix "$env:RUNNER_TEMP\poppler" --override-channels --channel conda-forge poppler
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "$env:RUNNER_TEMP\poppler\Library\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - run: pdftoppm -v
+      - run: uv sync --locked --no-editable
+      - name: Tests, with a warning for every text file opened without an encoding
+        run: uv run --no-sync python -X warn_default_encoding -m pytest
+
   # The oldest poppler the README promises: Debian 12 ships 22.12.0. The image's Python version
   # does not matter here, its Debian release does.
   test-poppler-floor:
