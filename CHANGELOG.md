@@ -4,7 +4,7 @@ Notable changes to renderdiff. A release has a `## X.Y.Z - YYYY-MM-DD` heading, 
 sit under the sections of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/): Added,
 Changed, Fixed, Security.
 
-## Unreleased
+## 0.1.1 - 2026-12-20
 
 ### Fixed
 
