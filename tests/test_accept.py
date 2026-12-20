@@ -6,7 +6,7 @@ import json
 import shutil
 
 import pytest
-from helpers import FIXTURES, candidates, summary
+from helpers import FIXTURES, NOT_ON_WINDOWS, candidates, summary
 
 from renderdiff import accept
 from renderdiff.__main__ import main
@@ -385,7 +385,10 @@ def test_a_second_accept_leaves_accepted_entries_alone(tmp_path, capsys):
     assert run_accept(tmp_path, out, "--id", "a.pdf", "--reason", "again") == 2
 
 
-@pytest.mark.parametrize("name, other", [("report[1].pdf", "report1.pdf"), ("a?b.pdf", "axb.pdf")])
+@pytest.mark.parametrize(
+    "name, other",
+    [("report[1].pdf", "report1.pdf"), pytest.param("a?b.pdf", "axb.pdf", marks=NOT_ON_WINDOWS)],
+)
 def test_only_the_star_is_special_in_a_pattern(tmp_path, name, other):
     for side, source in (("base", "doc.pdf"), ("head", "doc-text.pdf")):
         (tmp_path / side).mkdir()

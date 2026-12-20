@@ -3,10 +3,12 @@ Schemas every report file a test reads is checked against."""
 
 import json
 import pathlib
+import sys
 from collections.abc import Collection, Iterable
 from typing import Any
 
 import jsonschema
+import pytest
 
 from renderdiff import core, inputs
 from renderdiff.model import DocResult
@@ -16,6 +18,10 @@ from renderdiff.settings import Settings
 FIXTURES = pathlib.Path(__file__).parent / "fixtures"
 SCHEMAS = pathlib.Path(__file__).parent.parent / "schemas"
 POPPLER = Poppler.find()
+# For a test whose stand-in for a poppler program is a shell script.
+SHELL_SCRIPTS = pytest.mark.skipif(sys.platform == "win32", reason="Windows runs no shell script")
+# NTFS refuses "?" and the control characters in a file name.
+NOT_ON_WINDOWS = pytest.mark.skipif(sys.platform == "win32", reason="NTFS refuses this name")
 
 
 def compare(

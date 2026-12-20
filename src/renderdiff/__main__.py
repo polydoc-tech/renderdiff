@@ -246,7 +246,8 @@ def main(argv: list[str] | None = None) -> int:
     # encoding (Windows before Python 3.15).
     for stream in (sys.stdout, sys.stderr):
         if isinstance(stream, io.TextIOWrapper):
-            stream.reconfigure(encoding="utf-8")
+            # "\n" also on Windows, so that stdout holds the same bytes as summary.md.
+            stream.reconfigure(encoding="utf-8", newline="\n")
     try:
         # argparse exits 2 on a usage error, which is trouble here too.
         a = parser().parse_args(argv)

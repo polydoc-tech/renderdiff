@@ -4,6 +4,15 @@ Notable changes to renderdiff. A release has a `## X.Y.Z - YYYY-MM-DD` heading, 
 sit under the sections of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/): Added,
 Changed, Fixed, Security.
 
+## Unreleased
+
+### Fixed
+
+- On Windows every PDF ended as an `error` ("pdfinfo printed no page count"), because poppler's
+  programs end their lines there with CRLF.
+- On Windows the summary that `renderdiff compare` prints ends its lines with LF, as
+  `summary.md` does.
+
 ## 0.1.0 - 2026-12-19
 
 The first release. The command line and the file formats below are what SemVer applies to (see
