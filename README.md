@@ -12,6 +12,8 @@ under `text-transform: capitalize`, as [CSS Text 3](https://www.w3.org/TR/css-te
 asks: in a Dutch heading, Chrome 158 prints "ijsselmeer" as "Ijsselmeer" and Chrome 159 as
 "IJsselmeer". The [Chrome upgrade recipe](https://github.com/polydoc-tech/renderdiff/tree/main/examples/chrome-upgrade/) finds that change with two
 Chrome for Testing builds, and CI runs it on every pull request.
+[How PolyDoc checks a Chrome upgrade](https://docs.polydoc.tech/learn/checking-chrome-upgrades/)
+describes that check and what it has found.
 
 ## Install
 
