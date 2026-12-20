@@ -549,7 +549,7 @@ def test_without_poppler_a_pdf_is_trouble_with_an_install_hint(tmp_path, monkeyp
     err = capsys.readouterr().err
     assert code == 2
     assert "poppler's pdfinfo, pdffonts, pdftotext, pdftoppm not found on PATH" in err
-    assert "apt install poppler-utils" in err
+    assert poppler.INSTALL[sys.platform] in err
 
 
 def test_without_poppler_screenshots_still_compare(tmp_path, monkeypatch):

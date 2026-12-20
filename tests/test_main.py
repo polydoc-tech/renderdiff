@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import sys
 
 import pikepdf
 import pytest
@@ -451,6 +452,9 @@ def test_a_file_that_is_empty_or_a_directory_is_trouble(tmp_path, capsys, file, 
     assert problem in capsys.readouterr().err
 
 
+@pytest.mark.skipif(
+    sys.platform in ("darwin", "win32"), reason="APFS and NTFS store only Unicode file names"
+)
 def test_a_file_name_that_is_not_utf8_is_trouble(tmp_path, capsys):
     for name in ("base", "head"):
         (tmp_path / name).mkdir()

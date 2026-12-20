@@ -108,7 +108,9 @@ class Poppler:
     def run(self, program: str, *args: str, pages: int) -> str:
         """program's stdout. pages: how many pages the call reads, which sets its time limit."""
         with self.output(program, *args, pages=pages) as out:
-            return out.read().decode("utf-8", "replace")
+            text = out.read().decode("utf-8", "replace")
+        # On Windows poppler's programs print in text mode, which turns each "\n" into "\r\n".
+        return text.replace("\r\n", "\n") if sys.platform == "win32" else text
 
     @contextlib.contextmanager
     def output(self, program: str, *args: str, pages: int) -> Iterator[BinaryIO]:
