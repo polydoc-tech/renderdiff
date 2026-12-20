@@ -17,7 +17,7 @@ import zlib
 import numpy as np
 import pikepdf
 import pytest
-from helpers import FIXTURES, POPPLER, compare
+from helpers import FIXTURES, POPPLER, SHELL_SCRIPTS, compare
 from hypothesis import given
 from hypothesis import strategies as st
 from PIL import Image
@@ -247,6 +247,7 @@ def test_a_page_of_nested_forms_stops_at_the_memory_cap(tmp_path):
     assert resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024 < cap
 
 
+@SHELL_SCRIPTS
 def test_the_text_cap_stops_a_program_that_never_ends_its_output(tmp_path, monkeypatch):
     loud = tmp_path / "bin" / "pdftotext"
     loud.parent.mkdir()
@@ -261,6 +262,7 @@ def test_the_text_cap_stops_a_program_that_never_ends_its_output(tmp_path, monke
     assert e.value.data["limit"] == "text_bytes"
 
 
+@SHELL_SCRIPTS
 def test_a_failed_program_is_the_documents_error_with_its_message(tmp_path):
     failing = tmp_path / "pdffonts"
     failing.write_text("#!/bin/sh\necho 'bad xref' >&2\nexit 3\n", encoding="utf-8")

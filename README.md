@@ -28,8 +28,10 @@ It needs Python 3.13 or newer. For PDFs it needs poppler 22.12 or newer, whose c
 | macOS | `brew install poppler` |
 | Windows, or anywhere else | `conda install -c conda-forge poppler` |
 
-CI tests renderdiff on Linux only: on Python 3.13 and 3.15, on the oldest dependency versions
-`pyproject.toml` allows, and on poppler 22.12.0. macOS and Windows are untested.
+CI tests renderdiff on Linux: on Python 3.13 and 3.15, on the oldest dependency versions
+`pyproject.toml` allows, and on poppler 22.12.0. macOS and Windows are best effort: CI runs the
+tests there too, on Python 3.15 with poppler from Homebrew and conda-forge, but a failure there
+does not hold back a change.
 
 ## Quick start
 

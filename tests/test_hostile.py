@@ -16,7 +16,16 @@ import zlib
 
 import pikepdf
 import pytest
-from helpers import FIXTURES, POPPLER, candidates, compare, messages, summary
+from helpers import (
+    FIXTURES,
+    NOT_ON_WINDOWS,
+    POPPLER,
+    SHELL_SCRIPTS,
+    candidates,
+    compare,
+    messages,
+    summary,
+)
 from hypothesis import example, given
 from hypothesis import strategies as st
 from markdown_it import MarkdownIt
@@ -452,6 +461,7 @@ def test_a_raster_batch_is_sized_by_the_pixels_of_its_pages(edited, monkeypatch)
     assert on_disk[0] <= budget < on_disk[1]
 
 
+@SHELL_SCRIPTS
 def test_a_poppler_call_that_runs_out_of_time_is_this_documents_error(tmp_path, monkeypatch):
     slow = tmp_path / "bin" / "pdftoppm"
     slow.parent.mkdir()
@@ -532,6 +542,7 @@ def test_an_eps_file_named_png_never_reaches_ghostscript(tmp_path, monkeypatch):
 # Finding poppler
 
 
+@SHELL_SCRIPTS
 def test_poppler_comes_only_from_absolute_directories(tmp_path, monkeypatch):
     planted = tmp_path / "pdfinfo"
     planted.write_text("#!/bin/sh\necho planted\n", encoding="utf-8")
@@ -549,7 +560,7 @@ def test_without_poppler_a_pdf_is_trouble_with_an_install_hint(tmp_path, monkeyp
     err = capsys.readouterr().err
     assert code == 2
     assert "poppler's pdfinfo, pdffonts, pdftotext, pdftoppm not found on PATH" in err
-    assert "apt install poppler-utils" in err
+    assert poppler.INSTALL[sys.platform] in err
 
 
 def test_without_poppler_screenshots_still_compare(tmp_path, monkeypatch):
@@ -572,7 +583,8 @@ def test_poppler_path_looks_only_there(tmp_path, capsys):
         tmp_path, FIXTURES / "doc.pdf", FIXTURES / "doc.pdf", "--poppler-path", str(real)
     )
     programs = summary(out)["tool"]["programs"]
-    assert code == 0 and programs["pdftoppm"] == str(real / "pdftoppm")
+    exe = "pdftoppm.exe" if sys.platform == "win32" else "pdftoppm"
+    assert code == 0 and programs["pdftoppm"] == str(real / exe)
 
 
 # Input trees
@@ -638,7 +650,14 @@ def test_a_results_json_that_leads_outside_is_trouble(tmp_path, capsys):
     assert "results.json' leads outside" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("name", ["a\nb.pdf", f"a{RLO}fdp.exe.pdf", "a\x1b[31mb.pdf"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param("a\nb.pdf", marks=NOT_ON_WINDOWS),
+        f"a{RLO}fdp.exe.pdf",
+        pytest.param("a\x1b[31mb.pdf", marks=NOT_ON_WINDOWS),
+    ],
+)
 def test_a_file_name_with_a_control_or_bidi_character_is_trouble(tmp_path, capsys, name):
     for label in ("base", "head"):
         (tmp_path / label).mkdir()
